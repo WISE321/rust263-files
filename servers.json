@@ -1,0 +1,5 @@
+{
+  "servers": [
+    { "name": "Rust 263 Private", "host": "ТВОЙ_ПУБЛИЧНЫЙ_IP", "port": 28015 }
+  ]
+}
