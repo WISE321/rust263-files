@@ -63,8 +63,10 @@ jobs:
           V="$VERSION_INPUT"
           if [ -z "$V" ]; then V="$(date +%d.%m.%Y)"; fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
+          # ВАЖНО: версия вшивается в main.launcherBuild — именно эту переменную
+          # лаунчер сравнивает с launcherVersion из servers.json. Не переименовывать.
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
-            -ldflags "-s -w -H windowsgui -X main.buildDate=$V" \
+            -ldflags "-s -w -H windowsgui -X main.launcherBuild=$V" \
             -o ../Rust263Launcher.exe .
 
       - name: Обновление launcherVersion в servers.json
