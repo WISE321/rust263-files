@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,38 +84,83 @@ func (a *App) downloadWorker(url, dir, version string) {
 	defer a.setButtons(true)
 	a.syncStatus("Подготовка...")
 
-	// страница gofile (…/d/ID) → прямая ссылка на файл (best-effort: у
-	// гостевого API бывает лимит error-notPremium — тогда качаем как есть)
-	if direct, name, ok := resolveGofilePage(url); ok {
-		if isSplitRar(name) {
-			a.syncStatus("gofile: составной архив не поддерживается")
-			walk.MsgBox(a.mw, "Скачивание клиента",
-				"Архив на gofile разбит на части ("+name+").\nЛаунчер умеет цельные .zip и .rar — загрузи клиент одним файлом\nи укажи в servers.json прямую ссылку (downloadUrl).",
-				walk.MsgBoxIconWarning)
-			return
-		}
-		url = direct
-	}
-	// gofile требует авторизацию даже для прямых ссылок — нужен гостевой токен
-	authToken := ""
-	if strings.Contains(url, "gofile.io") {
-		a.syncStatus("Авторизация на gofile…")
-		authToken = gofileGuestToken()
-	}
-
 	_ = os.MkdirAll(dir, 0o755)
 	archivePath := filepath.Join(filepath.Dir(dir), "Rust263_client.download")
 	partPath := archivePath + ".part"
 
-	// --- фаза 1: скачивание с докачкой и возможностью отмены
-	if err := downloadFile(url, archivePath, partPath, a, authToken); err != nil {
-		if errors.Is(err, errCancelled) {
+	// Источники по очереди: downloadUrl из servers.json, затем зеркала
+	// (downloadMirrors из servers.json), затем зашитая ссылка. У части
+	// провайдеров gofile целиком недоступен (сброс TCP при TLS-рукопожатии —
+	// «connection was forcibly closed by the remote host» со скриншотов
+	// игроков): не ответивший источник сменяется следующим автоматически.
+	srcs := a.downloadSources(url)
+	var lastErr error
+	for i, src := range srcs {
+		if len(srcs) > 1 {
+			a.syncStatus(fmt.Sprintf("Источник %d из %d…", i+1, len(srcs)))
+		}
+		retryErr, finalErr := a.tryDownloadSource(src, dir, version, archivePath, partPath)
+		if finalErr == nil && retryErr == nil {
+			return // скачано и распаковано
+		}
+		if finalErr != nil {
+			if errors.Is(finalErr, errCancelled) {
+				a.syncStatus("Загрузка отменена. Прогресс сохранён — продолжится при следующем скачивании.")
+			} else {
+				a.syncStatus("Ошибка: " + finalErr.Error())
+				walk.MsgBox(a.mw, "Ошибка", finalErr.Error(), walk.MsgBoxIconError)
+			}
+			return
+		}
+		lastErr = retryErr
+		a.syncStatus("Источник не отвечает — пробую следующий…")
+		if a.cancelDL.Load() {
 			a.syncStatus("Загрузка отменена. Прогресс сохранён — продолжится при следующем скачивании.")
 			return
 		}
-		a.syncStatus("Ошибка скачивания: " + err.Error())
-		walk.MsgBox(a.mw, "Ошибка скачивания", err.Error(), walk.MsgBoxIconError)
-		return
+	}
+	// ни один источник не ответил: даём игроку путь вручную
+	a.syncStatus("Ошибка скачивания: " + lastErr.Error())
+	_ = walk.Clipboard().SetText(srcs[0]) // ссылка в буфере — архив можно скачать в браузере
+	walk.MsgBox(a.mw, "Ошибка скачивания",
+		"Не удалось скачать архив ни с одного источника:\n"+lastErr.Error()+
+			"\n\nСсылка на архив скопирована в буфер обмена — скачай её в браузере,\nраспакуй архив в папку игры:\n"+dir,
+		walk.MsgBoxIconError)
+}
+
+// tryDownloadSource — скачать и распаковать с ОДНОГО источника.
+// retryErr != nil — источник не подошёл (сеть/страница/не архив), берём
+// следующий; finalErr != nil — прекращаем всё (отмена/диск/распаковка).
+func (a *App) tryDownloadSource(src, dir, version, archivePath, partPath string) (retryErr, finalErr error) {
+	// страница gofile (…/d/ID) — это HTML, напрямую её качать нельзя: если
+	// прямую ссылку вытащить не удалось (например, gofile недоступен целиком),
+	// сразу переходим к следующему источнику, а не грузим страницу как файл
+	if direct, name, ok := resolveGofilePage(src); ok {
+		if isSplitRar(name) {
+			return fmt.Errorf("gofile: составной архив (%s) — нужен цельный .rar/.zip", name), nil
+		}
+		src = direct
+	} else if isGofilePage(src) {
+		return errors.New("страница gofile не открылась (хостинг недоступен у твоего провайдера)"), nil
+	}
+	// публичная ссылка Яндекс.Диска → прямая ссылка на файл (доступен у всех
+	// российских провайдеров — надёжное зеркало рядом с gofile)
+	if direct, ok := resolveYandexPublic(src); ok {
+		src = direct
+	}
+	// gofile требует авторизацию даже для прямых ссылок — нужен гостевой токен
+	authToken := ""
+	if strings.Contains(src, "gofile.io") {
+		a.syncStatus("Авторизация на gofile…")
+		authToken = gofileGuestToken()
+	}
+
+	// --- фаза 1: скачивание с докачкой и возможностью отмены
+	if err := downloadFile(src, archivePath, partPath, a, authToken); err != nil {
+		if errors.Is(err, errCancelled) {
+			return nil, err
+		}
+		return err, nil // сеть/сервер — пробуем следующее зеркало
 	}
 
 	// --- фаза 2: распаковка
@@ -127,26 +173,19 @@ func (a *App) downloadWorker(url, dir, version string) {
 	kind, kerr := sniffArchive(archivePath)
 	if kerr != nil {
 		os.Remove(archivePath)
-		a.syncStatus("Ошибка: " + kerr.Error())
-		walk.MsgBox(a.mw, "Ошибка скачивания",
-			kerr.Error()+"\n\nЕсли в servers.json указана страница gofile (…/d/ID) —\nзамени её прямой ссылкой на файл (downloadUrl).",
-			walk.MsgBoxIconError)
-		return
+		return fmt.Errorf("источник отдал не архив: %v", kerr), nil
 	}
 	a.syncStatus("Распаковка (это долго, не закрывайте окно)...")
 	a.syncProgress(0)
+	var xerr error
 	if kind == "zip" {
-		if err := extractZip(archivePath, dir, a); err != nil {
-			a.syncStatus("Ошибка распаковки: " + err.Error())
-			walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
-			return
-		}
+		xerr = extractZip(archivePath, dir, a)
 	} else {
-		if err := extractRar(archivePath, dir, a); err != nil {
-			a.syncStatus("Ошибка распаковки: " + err.Error())
-			walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
-			return
-		}
+		xerr = extractRar(archivePath, dir, a)
+	}
+	if xerr != nil {
+		a.syncStatus("Ошибка распаковки: " + xerr.Error())
+		return nil, xerr // диск/битый архив — зеркала не помогут, стоп
 	}
 
 	// архив удаляется сам — место под него не остаётся
@@ -161,6 +200,55 @@ func (a *App) downloadWorker(url, dir, version string) {
 	msg += "\n\nНапоминаем: для игры нужен запущенный Steam и лицензия Rust."
 	walk.MsgBox(a.mw, "Готово", msg, walk.MsgBoxIconInformation)
 	go a.refreshServers() // обновить версии и новости
+	return nil, nil
+}
+
+// isGofilePage — это страница gofile (…/d/ID), а не прямой файл.
+func isGofilePage(pageURL string) bool {
+	u, err := url.Parse(pageURL)
+	return err == nil && strings.Contains(strings.ToLower(u.Host), "gofile.io") && strings.HasPrefix(u.Path, "/d/")
+}
+
+// resolveYandexPublic — публичная ссылка Яндекс.Диска (yadi.sk,
+// disk.yandex.ru/…) → прямая ссылка на файл через открытое API (без OAuth):
+// cloud-api.yandex.net/v1/disk/public/resources/download?public_key=…,
+// из ответа берём data.href (downloader.disk.yandex.ru, умеет Range-докачку).
+// Яндекс.Диск доступен у всех российских провайдеров — надёжное зеркало,
+// когда gofile целиком лежит.
+func resolveYandexPublic(pageURL string) (string, bool) {
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(u.Host)
+	switch host {
+	case "yadi.sk", "disk.yandex.ru", "yandexdisk.ru":
+	default:
+		if !strings.HasSuffix(host, ".yadi.sk") && !strings.HasSuffix(host, ".yandex.ru") && !strings.HasSuffix(host, ".yandexdisk.ru") {
+			return "", false
+		}
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	req, rerr := http.NewRequest("GET",
+		"https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key="+url.QueryEscape(pageURL), nil)
+	if rerr != nil {
+		return "", false
+	}
+	req.Header.Set("User-Agent", gofileUA)
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Href string `json:"href"`
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if json.Unmarshal(b, &body) != nil || body.Href == "" {
+		return "", false
+	}
+	return body.Href, true
 }
 
 func downloadFile(url, archivePath, partPath string, a *App, authToken string) error {
@@ -242,7 +330,30 @@ func downloadFile(url, archivePath, partPath string, a *App, authToken string) e
 		}
 	}
 	a.syncStatus("Скачивание завершено: " + humanGB(float64(written)))
-	return os.Rename(partPath, archivePath)
+	// Закрыть файл ДО переименования: defer срабатывает уже после return, и
+	// os.Rename выполнялся с ещё открытым дескриптором — Windows отвечала
+	// «The process cannot access the file because it is being used by another
+	// process» (скриншот игрока: rename …download.part → …download), и все
+	// скачанные гигабайты пропадали. Повторы — против антивируса: Defender
+	// держит свежескачанный файл открытым ещё несколько секунд.
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
+	return renameWithRetry(partPath, archivePath)
+}
+
+// renameWithRetry — переименование с повторами (~8 с): параллельный скан
+// антивируса и файловый индексатор Windows держат файл открытым, и одиночный
+// os.Rename падает с «being used by another process».
+func renameWithRetry(from, to string) error {
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return err
 }
 
 func extractZip(zipPath, dest string, a *App) error {
@@ -317,6 +428,45 @@ func extractZip(zipPath, dest string, a *App) error {
 	return nil
 }
 
+// gofileUA — браузерный User-Agent: с голым «Go-http-client» gofile
+// (за ним Cloudflare) часто рвёт соединение на своих доменах.
+const gofileUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+var (
+	gofileWtMu sync.Mutex
+	gofileWt   string
+)
+
+// gofileWebsiteToken — wt-токен сайта gofile (API contents принимает его
+// параметром wt): парсим из global.js на сайте. Сайт недоступен (например,
+// у провайдера заблокирован весь gofile) → пустая строка, запрос к contents
+// пробуем без wt.
+func gofileWebsiteToken() string {
+	gofileWtMu.Lock()
+	defer gofileWtMu.Unlock()
+	if gofileWt != "" {
+		return gofileWt
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	req, err := http.NewRequest("GET", "https://gofile.io/dist/js/global.js", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", gofileUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	m := regexp.MustCompile(`websiteToken\s*[:=]\s*"([^"]+)"`).FindSubmatch(b)
+	if m == nil {
+		return ""
+	}
+	gofileWt = string(m[1])
+	return gofileWt
+}
+
 // gofileGuestToken — гостевой аккаунт gofile: прямые ссылки на файлы
 // (store-….gofile.io/download/web/…) отдают содержимое только с заголовком
 // Authorization: Bearer <токен>. Токен кэшируется на время сессии.
@@ -327,7 +477,13 @@ func gofileGuestToken() string {
 		return gofileTok
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Post("https://api.gofile.io/accounts", "application/json", nil)
+	req, rerr := http.NewRequest("POST", "https://api.gofile.io/accounts", nil)
+	if rerr != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", gofileUA)
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -372,10 +528,15 @@ func resolveGofilePage(pageURL string) (direct, fileName string, ok bool) {
 	if tok == "" {
 		return "", "", false
 	}
+	api := "https://api.gofile.io/contents/" + url.PathEscape(id) + "?page=1&pageSize=100"
+	if wt := gofileWebsiteToken(); wt != "" {
+		api += "&wt=" + url.QueryEscape(wt)
+	}
 	client := &http.Client{Timeout: 20 * time.Second}
-	req, _ := http.NewRequest("GET",
-		"https://api.gofile.io/contents/"+url.PathEscape(id)+"?page=1&pageSize=100", nil)
+	req, _ := http.NewRequest("GET", api, nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("User-Agent", gofileUA)
+	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", false
@@ -591,7 +752,7 @@ func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitma
 }
 
 // menuBtn — пункт левого меню (как в референсе): иконка + подпись; выбранный
-// пункт получает тёмно-оранжевую скруглённую подложку и оранжевый текст.
+// пункт получает тёмно-оранжевую подложку и оранжевый текст.
 // Для пунктов без состояния (Discord и т.п.) передаётся key="".
 func menuBtn(a *App, assignTo **walk.CustomWidget, key, text string, icon *walk.Bitmap, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
 	handler := func(x, y int, b walk.MouseButton) {
