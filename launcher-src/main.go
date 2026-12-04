@@ -441,6 +441,38 @@ func (a *App) effectiveVersion() string {
 	return a.remote.ClientVersion
 }
 
+// downloadSources — ссылки на архив клиента по приоритету: downloadUrl из
+// servers.json, затем зеркала downloadMirrors (запасные хостинги — например
+// страница gofile при лежащем прямом хосте или Яндекс.Диск), затем зашитая
+// ссылка. Пустые строки и дубликаты пропускаются.
+func (a *App) downloadSources(primary string) []string {
+	a.mu.Lock()
+	mirrors := append([]string(nil), a.remote.DownloadMirrors...)
+	a.mu.Unlock()
+	out := make([]string, 0, 2+len(mirrors))
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		for _, x := range out {
+			if strings.EqualFold(x, u) {
+				return
+			}
+		}
+		out = append(out, u)
+	}
+	add(primary)
+	for _, m := range mirrors {
+		add(m)
+	}
+	add(defaultClientURL)
+	if len(out) == 0 {
+		out = []string{primary}
+	}
+	return out
+}
+
 func mustJSON(v interface{}) []byte {
 	b, _ := json.MarshalIndent(v, "", "  ")
 	return b
