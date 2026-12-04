@@ -292,7 +292,7 @@ func ParseNews(data []byte) ([]NewsItem, error) {
 
 // FetchNews скачивает новости по URL. ok=false — файла нет/недоступен (лаунчер
 // покажет последнее скачанное или запасной текст).
-func FetchNews(url string) ( []NewsItem, bool) {
+func FetchNews(url string) ([]NewsItem, bool) {
 	if url == "" {
 		return nil, false
 	}
