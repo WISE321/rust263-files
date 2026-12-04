@@ -16,6 +16,7 @@ import (
     "io"
     "net"
     "net/http"
+    "net/url"
     "os"
     "os/exec"
     "path/filepath"
@@ -24,6 +25,7 @@ import (
     "sync"
     "sync/atomic"
     "time"
+    "unsafe"
 
     "embed"
 
@@ -32,17 +34,17 @@ import (
     "github.com/lxn/walk"
     "github.com/lxn/win"
     dec "github.com/lxn/walk/declarative"
+    "github.com/nwaples/rardecode/v2"
+    "golang.org/x/sys/windows"
 )
 
 // ---------------------------------------------------------------- палитра
 
 // launcherBuild — версия сборки (видна внизу меню, сравнивается с launcherVersion
-// из servers.json). Имя СПЕЦИАЛЬНО не buildDate: GitHub Actions по привычке
-// пробует -ldflags "-X main.buildDate=ДАТА" (дата-число, одинаковое в день
-// релиза) — не найдя такой var, линковщик молча пропускает -X, и версия
-// берётся отсюда. Это гарантирует, что пересборка в тот же день получает
-// новую строку версии и самообновление срабатывает.
-var launcherBuild = "04.12.2026-1"
+// из servers.json). По умолчанию «dev»: CI всегда вшивает настоящую версию
+// через -ldflags "-X main.launcherBuild=ВЕРСИЯ" (см. release.yml); локальная
+// сборка без ldflags честно помечается dev и видит доступный апдейт.
+var launcherBuild = "dev"
 
 const (
     maxServers = 8
@@ -53,6 +55,13 @@ const (
 
     // defaultNewsURL — новости вкладки НОВОСТИ (правятся на GitHub).
     defaultNewsURL = "https://raw.githubusercontent.com/WISE321/rust263-files/main/news.json"
+
+    // defaultClientURL — прямой URL архива клиента на gofile (файл
+    // rust_client_263.rar, ~22.4 ГБ). gofile отдаёт файл только с
+    // авторизацией гостя — лаунчер сам получает токен (gofileGuestToken).
+    // Приоритет у downloadUrl из servers.json; в настройках лаунчера
+    // ссылку менять нельзя.
+    defaultClientURL = "https://store-eu-par-13.gofile.io/download/web/cb4eec8a-a16c-43c7-b330-05b899277053/rust_client_263.rar"
 )
 
 // logoPNG — логотип лаунчера, вшивается в exe на этапе сборки (go:embed).
@@ -293,6 +302,7 @@ type App struct {
     dlBtn          *walk.CustomWidget
     cancelBtn      *walk.CustomWidget
     launcherBtn    *walk.CustomWidget // «ОБНОВИТЬ ЛАУНЧЕР» (видна при апдейте)
+    updateBar      *walk.CustomWidget // полоса «доступно обновление» внизу окна
 
     // вкладки и сайдбар
     pageNews, pageDl, pageSrv *walk.Composite
@@ -350,13 +360,17 @@ func localVersion(dir string) string {
 }
 
 func loadSettings() Settings {
-    s := Settings{GameDir: `C:\Rust263`, ServersURL: defaultServersURL}
+    s := Settings{GameDir: `C:\Rust263`}
     data, err := os.ReadFile(settingsPath())
     if err == nil {
         _ = json.Unmarshal(data, &s)
     }
-    if s.ServersURL == "" { // миграция старых settings.json
-        s.ServersURL = defaultServersURL
+    // Ссылки (клиент/серверы/новости) из settings.json больше не читаются:
+    // они зашиты в лаунчер и правятся только в репозитории (servers.json) —
+    // так их нельзя сломать через чужой settings.json.
+    s.DownloadURL, s.ServersURL, s.NewsURL = "", "", ""
+    if s.GameDir == "" {
+        s.GameDir = `C:\Rust263`
     }
     return s
 }
@@ -380,7 +394,8 @@ func loadConfig(a *App) a2s.Config {
     return a2s.Config{Servers: defaultServers}
 }
 
-// effectiveDownloadURL: ссылка из JSON (пульт админа) приоритетнее локальной —
+// effectiveDownloadURL: ссылка из servers.json (пульт админа) приоритетнее
+// зашитой (в настройках лаунчера ссылок больше нет)
 // при переезде на хостинг игрокам ничего менять не нужно.
 func (a *App) effectiveDownloadURL() string {
     a.mu.Lock()
@@ -388,7 +403,7 @@ func (a *App) effectiveDownloadURL() string {
     if a.remote.DownloadURL != "" {
         return a.remote.DownloadURL
     }
-    return a.settings.DownloadURL
+    return defaultClientURL
 }
 
 func (a *App) effectiveVersion() string {
@@ -741,6 +756,11 @@ func (a *App) syncVersions() {
         if a.launcherBtn != nil {
             a.launcherBtn.SetVisible(upd)
         }
+        if a.updateBar != nil {
+            // полоса внизу окна: видна всё время, пока есть апдейт — в том
+            // числе после отказа («Нет») в стартовом диалоге обновления
+            a.updateBar.SetVisible(upd)
+        }
         // самообновление: один раз за сессию сразу предлагаем обновиться
         if upd && atomic.CompareAndSwapInt32(&a.updateAsked, 0, 1) {
             if walk.MsgBox(a.mw, "Обновление лаунчера",
@@ -946,41 +966,93 @@ func (a *App) updateLauncher() {
 
 // ---------------------------------------------------------------- настройки
 
+// ---------------------------------------------------------------- выбор папки
+
+var (
+    dllShell32               = windows.NewLazySystemDLL("shell32.dll")
+    procSHBrowseForFolderW   = dllShell32.NewProc("SHBrowseForFolderW")
+    procSHGetPathFromIDListW = dllShell32.NewProc("SHGetPathFromIDListW")
+)
+
+// browseInfoW — BROWSEINFOW из shell32 (в lxn/win его нет): параметры
+// системного диалога выбора папки.
+type browseInfoW struct {
+    hwndOwner      uintptr
+    pidlRoot       uintptr
+    pszDisplayName *uint16 // буфер под отображаемое имя папки
+    lpszTitle      *uint16
+    ulFlags        uint32
+    lpfn           uintptr // колбэк (не нужен)
+    lParam         uintptr
+    iImage         int32
+}
+
+// browseFolder — системный «Обзор папок» (как в установщиках): дерево папок
+// с кнопкой «Создать папку». Возвращает путь и флаг «не Отмена».
+func browseFolder(owner win.HWND, title string) (string, bool) {
+    titlePtr, err := windows.UTF16PtrFromString(title)
+    if err != nil {
+        return "", false
+    }
+    disp := make([]uint16, 2048)
+    bi := browseInfoW{
+        hwndOwner:      uintptr(owner),
+        pszDisplayName: &disp[0],
+        lpszTitle:      titlePtr,
+        // BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE
+        ulFlags: 0x0001 | 0x0010 | 0x0040,
+    }
+    pidl, _, _ := procSHBrowseForFolderW.Call(uintptr(unsafe.Pointer(&bi)))
+    if pidl == 0 {
+        return "", false // пользователь нажал Отмена
+    }
+    defer win.CoTaskMemFree(pidl)
+    pathPtr, _, _ := procSHGetPathFromIDListW.Call(pidl)
+    if pathPtr == 0 {
+        return "", false
+    }
+    // uintptr из syscall.Call → *uint16 — санкционированный паттерн для
+    // результатов syscall; go vet -unsafeptr ругается ложно (поэтому vet в
+    // этом проекте запускается с -unsafeptr=false)
+    return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(pathPtr))), true
+}
+
+// ---------------------------------------------------------------- настройки
+
 func (a *App) openSettings() {
     var dlg *walk.Dialog
-    var leDir, leURL, leServers, leNews *walk.LineEdit
+    var leDir *walk.LineEdit
 
     _, runErr := (dec.Dialog{
         AssignTo:   &dlg,
         Title:      "Настройки",
         Background: dB(colSide),
-        MinSize:    dec.Size{Width: 500, Height: 400},
+        MinSize:    dec.Size{Width: 560, Height: 240},
         Layout:     dec.VBox{},
         Children: []dec.Widget{
-            dec.Label{Text: "Папка игры (куда скачан клиент):", TextColor: colText},
-            dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`},
-            dec.VSpacer{Size: 6},
-            dec.Label{Text: "Ссылка на ZIP-архив клиента (~30 ГБ):", TextColor: colText},
-            dec.LineEdit{AssignTo: &leURL, Text: a.settings.DownloadURL, CueBanner: "https://..."},
-            dec.VSpacer{Size: 6},
-            dec.Label{Text: "Ссылка на список серверов (JSON):", TextColor: colText},
-            dec.LineEdit{AssignTo: &leServers, Text: a.settings.ServersURL, CueBanner: defaultServersURL},
-            dec.Label{Text: "По умолчанию: " + defaultServersURL, TextColor: colTextDim, Font: fontSubtitle},
-            dec.VSpacer{Size: 6},
-            dec.Label{Text: "Ссылка на новости (news.json):", TextColor: colText},
-            dec.LineEdit{AssignTo: &leNews, Text: a.settings.NewsURL, CueBanner: defaultNewsURL},
-            dec.Label{Text: "Новости правятся в репозитории — это поле можно не менять.", TextColor: colTextDim, Font: fontSubtitle},
-            dec.Label{Text: `Формат JSON: {"servers":[{"name":"Имя","host":"IP","port":28015}]}`, TextColor: colTextDim},
-            dec.Label{Text: `Необязательные поля JSON: "downloadUrl" (приоритетнее ссылки выше), "clientVersion", "notice", "discord", "telegram".`, TextColor: colTextDim},
-            dec.VSpacer{Size: 8},
+            dec.Label{Text: "Папка игры (куда распаковать клиент):", TextColor: colText},
+            dec.Composite{
+                Layout: dec.HBox{MarginsZero: true, Spacing: 6},
+                Children: []dec.Widget{
+                    dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`, ReadOnly: true},
+                    dec.PushButton{Text: "Обзор…", MinSize: dec.Size{Width: 90}, OnClicked: func() {
+                        if p, ok := browseFolder(dlg.Handle(), "Выбери папку для установки клиента"); ok && p != "" {
+                            leDir.SetText(p)
+                        }
+                    }},
+                },
+            },
+            dec.VSpacer{Size: 4},
+            dec.Label{Text: "Ссылки на клиент, список серверов и новости зашиты в лаунчер", TextColor: colTextDim, Font: fontSubtitle},
+            dec.Label{Text: "и меняются только в репозитории (servers.json) — здесь их менять нельзя.", TextColor: colTextDim, Font: fontSubtitle},
+            dec.VSpacer{StretchFactor: 1},
             dec.Composite{
                 Layout: dec.HBox{},
                 Children: []dec.Widget{
                     dec.PushButton{Text: "Сохранить", OnClicked: func() {
-                        a.settings.GameDir = strings.TrimSpace(leDir.Text())
-                        a.settings.DownloadURL = strings.TrimSpace(leURL.Text())
-                        a.settings.ServersURL = strings.TrimSpace(leServers.Text())
-                        a.settings.NewsURL = strings.TrimSpace(leNews.Text())
+                        if p := strings.TrimSpace(leDir.Text()); p != "" {
+                            a.settings.GameDir = p
+                        }
                         if err := saveSettings(a.settings); err != nil {
                             walk.MsgBox(dlg, "Ошибка", "Не удалось сохранить настройки: "+err.Error(), walk.MsgBoxIconError)
                             return
@@ -1016,17 +1088,35 @@ func (a *App) startDownload() {
     url := a.effectiveDownloadURL()
     version := a.effectiveVersion()
     if url == "" {
-        walk.MsgBox(a.mw, "Нет ссылки", "Ссылка на архив клиента не задана.\nУкажите её в Настройках или в servers.json (поле downloadUrl).", walk.MsgBoxIconWarning)
+        walk.MsgBox(a.mw, "Нет ссылки", "Ссылка на архив клиента не задана (downloadUrl в servers.json).", walk.MsgBoxIconWarning)
         return
     }
     dir := a.settings.GameDir
     if dir == "" {
         dir = `C:\Rust263`
     }
+    // прикинуть размер архива для текста вопроса (не удалось — не критично);
+    // gofile отдаёт размер только с авторизацией гостя
+    sizeNote := "размер уточнится при скачивании"
+    if req, err := http.NewRequest("HEAD", url, nil); err == nil {
+        if strings.Contains(url, "gofile.io") {
+            if tok := gofileGuestToken(); tok != "" {
+                req.Header.Set("Authorization", "Bearer "+tok)
+            }
+        }
+        if resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req); err == nil {
+            if resp.Body != nil {
+                resp.Body.Close()
+            }
+            if resp.ContentLength > 0 {
+                sizeNote = "размер архива: " + humanGB(float64(resp.ContentLength))
+            }
+        }
+    }
     r := walk.MsgBox(a.mw, "Скачать клиент",
-        fmt.Sprintf("Будет скачан архив клиента Rust 263 (~30 ГБ) и распакован в:\n%s\n\n"+
-            "Нужно около 60 ГБ свободного места (архив + распаковка, архив удалится сам).\n"+
-            "Требуется Steam и лицензия Rust.\n\nНачать?", dir),
+        fmt.Sprintf("Будет скачан архив клиента Rust 263 (%s) и распакован в:\n%s\n\n"+
+            "Нужно свободное место на архив и распаковку — архив удалится сам.\n"+
+            "Требуется Steam и лицензия Rust.\n\nНачать?", sizeNote, dir),
         walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
     if r != walk.DlgCmdYes {
         return
@@ -1041,12 +1131,31 @@ func (a *App) downloadWorker(url, dir, version string) {
     defer a.setButtons(true)
     a.syncStatus("Подготовка...")
 
+    // страница gofile (…/d/ID) → прямая ссылка на файл (best-effort: у
+    // гостевого API бывает лимит error-notPremium — тогда качаем как есть)
+    if direct, name, ok := resolveGofilePage(url); ok {
+        if isSplitRar(name) {
+            a.syncStatus("gofile: составной архив не поддерживается")
+            walk.MsgBox(a.mw, "Скачивание клиента",
+                "Архив на gofile разбит на части ("+name+").\nЛаунчер умеет цельные .zip и .rar — загрузи клиент одним файлом\nи укажи в servers.json прямую ссылку (downloadUrl).",
+                walk.MsgBoxIconWarning)
+            return
+        }
+        url = direct
+    }
+    // gofile требует авторизацию даже для прямых ссылок — нужен гостевой токен
+    authToken := ""
+    if strings.Contains(url, "gofile.io") {
+        a.syncStatus("Авторизация на gofile…")
+        authToken = gofileGuestToken()
+    }
+
     _ = os.MkdirAll(dir, 0o755)
-    zipPath := filepath.Join(filepath.Dir(dir), "Rust263_client.zip")
-    partPath := zipPath + ".part"
+    archivePath := filepath.Join(filepath.Dir(dir), "Rust263_client.download")
+    partPath := archivePath + ".part"
 
     // --- фаза 1: скачивание с докачкой и возможностью отмены
-    if err := downloadFile(url, zipPath, partPath, a); err != nil {
+    if err := downloadFile(url, archivePath, partPath, a, authToken); err != nil {
         if errors.Is(err, errCancelled) {
             a.syncStatus("Загрузка отменена. Прогресс сохранён — продолжится при следующем скачивании.")
             return
@@ -1062,15 +1171,34 @@ func (a *App) downloadWorker(url, dir, version string) {
             a.cancelBtn.SetVisible(false)
         }
     })
-    a.syncStatus("Распаковка (это долго, не закрывайте окно)...")
-    a.syncProgress(0)
-    if err := extractZip(zipPath, dir, a); err != nil {
-        a.syncStatus("Ошибка распаковки: " + err.Error())
-        walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
+    // zip или rar решаем по сигнатуре файла, а не по расширению ссылки
+    kind, kerr := sniffArchive(archivePath)
+    if kerr != nil {
+        os.Remove(archivePath)
+        a.syncStatus("Ошибка: " + kerr.Error())
+        walk.MsgBox(a.mw, "Ошибка скачивания",
+            kerr.Error()+"\n\nЕсли в servers.json указана страница gofile (…/d/ID) —\nзамени её прямой ссылкой на файл (downloadUrl).",
+            walk.MsgBoxIconError)
         return
     }
+    a.syncStatus("Распаковка (это долго, не закрывайте окно)...")
+    a.syncProgress(0)
+    if kind == "zip" {
+        if err := extractZip(archivePath, dir, a); err != nil {
+            a.syncStatus("Ошибка распаковки: " + err.Error())
+            walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
+            return
+        }
+    } else {
+        if err := extractRar(archivePath, dir, a); err != nil {
+            a.syncStatus("Ошибка распаковки: " + err.Error())
+            walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
+            return
+        }
+    }
 
-    _ = os.Remove(zipPath)
+    // архив удаляется сам — место под него не остаётся
+    _ = os.Remove(archivePath)
     _ = os.WriteFile(versionFilePath(dir), []byte(version), 0o644)
     a.syncProgress(0)
     a.syncStatus("Готово! Вкладка «СЕРВЕРА» → «ИГРАТЬ».")
@@ -1083,7 +1211,7 @@ func (a *App) downloadWorker(url, dir, version string) {
     go a.refreshServers() // обновить версии и новости
 }
 
-func downloadFile(url, zipPath, partPath string, a *App) error {
+func downloadFile(url, archivePath, partPath string, a *App, authToken string) error {
     var existing int64
     if st, err := os.Stat(partPath); err == nil {
         existing = st.Size()
@@ -1103,6 +1231,9 @@ func downloadFile(url, zipPath, partPath string, a *App) error {
         }
         if existing > 0 {
             req.Header.Set("Range", "bytes="+strconv.FormatInt(existing, 10)+"-")
+        }
+        if authToken != "" && strings.Contains(url, "gofile.io") {
+            req.Header.Set("Authorization", "Bearer "+authToken)
         }
         resp, err = client.Do(req)
         if err == nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
@@ -1159,7 +1290,7 @@ func downloadFile(url, zipPath, partPath string, a *App) error {
         }
     }
     a.syncStatus("Скачивание завершено: " + humanGB(float64(written)))
-    return os.Rename(partPath, zipPath)
+    return os.Rename(partPath, archivePath)
 }
 
 func extractZip(zipPath, dest string, a *App) error {
@@ -1234,6 +1365,194 @@ func extractZip(zipPath, dest string, a *App) error {
     return nil
 }
 
+// gofileGuestToken — гостевой аккаунт gofile: прямые ссылки на файлы
+// (store-….gofile.io/download/web/…) отдают содержимое только с заголовком
+// Authorization: Bearer <токен>. Токен кэшируется на время сессии.
+func gofileGuestToken() string {
+    gofileTokMu.Lock()
+    defer gofileTokMu.Unlock()
+    if gofileTok != "" {
+        return gofileTok
+    }
+    client := &http.Client{Timeout: 20 * time.Second}
+    resp, err := client.Post("https://api.gofile.io/accounts", "application/json", nil)
+    if err != nil {
+        return ""
+    }
+    defer resp.Body.Close()
+    var acc struct {
+        Status string `json:"status"`
+        Data   struct {
+            Token string `json:"token"`
+        } `json:"data"`
+    }
+    b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+    if json.Unmarshal(b, &acc) != nil || acc.Status != "ok" || acc.Data.Token == "" {
+        return ""
+    }
+    gofileTok = acc.Data.Token
+    return gofileTok
+}
+
+var (
+    gofileTokMu sync.Mutex
+    gofileTok   string
+)
+
+// resolveGofilePage — если url это СТРАНИЦА gofile (…/d/ID), а не прямой
+// файл, пробуем получить прямую ссылку через API (гостевой аккаунт). У
+// гостевых аккаунтов бывает лимит error-notPremium — тогда возвращаем
+// ok=false и качаем ссылку как есть.
+func resolveGofilePage(pageURL string) (direct, fileName string, ok bool) {
+    u, err := url.Parse(pageURL)
+    if err != nil || !strings.Contains(strings.ToLower(u.Host), "gofile.io") ||
+        !strings.HasPrefix(u.Path, "/d/") {
+        return "", "", false // не страница gofile — это уже прямая ссылка
+    }
+    id := strings.TrimPrefix(u.Path, "/d/")
+    if i := strings.IndexByte(id, '/'); i >= 0 {
+        id = id[:i]
+    }
+    if id == "" {
+        return "", "", false
+    }
+    tok := gofileGuestToken()
+    if tok == "" {
+        return "", "", false
+    }
+    client := &http.Client{Timeout: 20 * time.Second}
+    req, _ := http.NewRequest("GET",
+        "https://api.gofile.io/contents/"+url.PathEscape(id)+"?page=1&pageSize=100", nil)
+    req.Header.Set("Authorization", "Bearer "+tok)
+    resp, err := client.Do(req)
+    if err != nil {
+        return "", "", false
+    }
+    defer resp.Body.Close()
+    var body struct {
+        Status string `json:"status"`
+        Data   struct {
+            Type string `json:"type"`
+            Link string `json:"link"`
+            Name string `json:"name"`
+            Children map[string]struct {
+                Name string `json:"name"`
+                Type string `json:"type"`
+                Link string `json:"link"`
+                Size int64  `json:"size"`
+            } `json:"children"`
+        } `json:"data"`
+    }
+    b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+    if json.Unmarshal(b, &body) != nil || body.Status != "ok" {
+        return "", "", false
+    }
+    if body.Data.Type == "file" && body.Data.Link != "" {
+        return body.Data.Link, body.Data.Name, true
+    }
+    if len(body.Data.Children) == 1 {
+        for _, c := range body.Data.Children {
+            if c.Type == "file" && c.Link != "" {
+                return c.Link, c.Name, true
+            }
+        }
+    }
+    return "", "", false
+}
+
+// isSplitRar — составной архив (…partNN.rar): rardecode не умеет склеивать тома.
+func isSplitRar(name string) bool {
+    n := strings.ToLower(name)
+    return strings.HasSuffix(n, ".rar") && strings.Contains(n, ".part")
+}
+
+// sniffArchive — тип архива по сигнатуре: «PK…» — zip, «Rar!» — rar.
+func sniffArchive(path string) (string, error) {
+    f, err := os.Open(path)
+    if err != nil {
+        return "", err
+    }
+    defer f.Close()
+    magic := make([]byte, 8)
+    if _, err := io.ReadFull(f, magic); err != nil && err != io.ErrUnexpectedEOF {
+        return "", err
+    }
+    switch {
+    case bytes.HasPrefix(magic, []byte("PK\x03\x04")):
+        return "zip", nil
+    case bytes.HasPrefix(magic, []byte("Rar!\x1a\x07")):
+        return "rar", nil
+    }
+    return "", errors.New("файл не является zip- или rar-архивом (сервер отдал HTML-страницу?)")
+}
+
+// extractRar — распаковка RAR (форматы 4 и 5) через rardecode. Прогресс — по
+// распакованным байтам: общего размера в заголовках rar нет, поэтому до
+// конца процент оценивается по размеру самого архива (×1.5). Составные
+// .partN.rar не поддерживаются — только цельный архив.
+func extractRar(archivePath, dest string, a *App) error {
+    rc, err := rardecode.OpenReader(archivePath)
+    if err != nil {
+        return fmt.Errorf("rar-архив не читается: %v (составной .partN.rar не поддерживается — нужен цельный архив)", err)
+    }
+    defer rc.Close()
+
+    estTotal := int64(1)
+    if fi, err := os.Stat(archivePath); err == nil && fi.Size() > 0 {
+        estTotal = fi.Size() * 3 / 2
+    }
+    destClean := filepath.Clean(dest)
+    var unpacked int64
+    lastUI := time.Now()
+    for {
+        h, err := rc.Next()
+        if err == io.EOF {
+            break
+        }
+        if err != nil {
+            return err
+        }
+        name := strings.ReplaceAll(h.Name, "\\", "/")
+        if name == "" {
+            continue
+        }
+        target := filepath.Join(destClean, filepath.FromSlash(name))
+        if !strings.HasPrefix(target, destClean+string(os.PathSeparator)) {
+            return fmt.Errorf("опасный путь в архиве: %s", h.Name)
+        }
+        if h.IsDir {
+            if err := os.MkdirAll(target, 0o755); err != nil {
+                return err
+            }
+            continue
+        }
+        if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+            return err
+        }
+        out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+        if err != nil {
+            return err
+        }
+        n, cerr := io.CopyBuffer(out, rc, make([]byte, 8*1024*1024))
+        out.Close()
+        if cerr != nil {
+            return cerr
+        }
+        unpacked += n
+        if time.Since(lastUI) > 500*time.Millisecond {
+            lastUI = time.Now()
+            pct := int(100 * unpacked / estTotal)
+            if pct > 95 {
+                pct = 95 // оценка грубая: последние проценты — по завершении
+            }
+            a.syncProgress(pct)
+            a.syncStatus(fmt.Sprintf("Распаковка: %s (%d%%)", filepath.Base(name), pct))
+        }
+    }
+    a.syncProgress(100)
+    return nil
+}
+
 // ---------------------------------------------------------------- потокобезопасный UI
 
 func (a *App) syncStatus(s string) {
@@ -1297,8 +1616,9 @@ func paintFramed(cwRef **walk.CustomWidget, icon *walk.Bitmap, text string, f *w
     }
 }
 
-// framedBtn — чёрная скруглённая кнопка с градиентной обводкой.
-func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitmap, text string, f *walk.Font, fg, fgOff walk.Color, height, stretch int, visible bool, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
+// framedBtn — чёрная скруглённая кнопка с градиентной обводкой; width>0
+// фиксирует и ширину (иначе VBox растягивает кнопку на всю ширину страницы).
+func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitmap, text string, f *walk.Font, fg, fgOff walk.Color, height, width, stretch int, visible bool, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
     handler := func(x, y int, b walk.MouseButton) {
         if b == walk.LeftButton && onClick != nil {
             onClick(x, y, b)
@@ -1308,8 +1628,8 @@ func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitma
         AssignTo:            assignTo,
         Background:          dB(parent),
         Visible:             visible,
-        MinSize:             dec.Size{Height: height},
-        MaxSize:             dec.Size{Height: height}, // фикс высоты: sf=0 walk считает за 1 и растягивает кнопку
+        MinSize:             dec.Size{Width: width, Height: height},
+        MaxSize:             dec.Size{Width: width, Height: height}, // фикс размеров: sf=0 walk считает за 1 и растягивает кнопку
         StretchFactor:       stretch,
         InvalidatesOnResize: true,
         PaintMode:           dec.PaintBuffered,
@@ -1373,6 +1693,21 @@ func playBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
             txtCol = colTextDim
         }
         return canvas.DrawTextPixels("ИГРАТЬ", wfBig, txtCol, bounds, walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+    }
+}
+
+// updateBarPaint — полоса «доступно обновление»: градиентный оранжевый фрейм
+// play.png, тёмная надпись по центру; клик по полосе запускает самообновление.
+func updateBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
+    return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, cwRef, brushContent, bounds)
+        if frame := frames["play"]; frame != nil {
+            if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
+                return err
+            }
+        }
+        return canvas.DrawTextPixels("ДОСТУПНА НОВАЯ ВЕРСИЯ ЛАУНЧЕРА — НАЖМИТЕ, ЧТОБЫ ОБНОВИТЬСЯ", wfBold, colOnYellow, bounds,
+            walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
     }
 }
 
@@ -1653,9 +1988,33 @@ func main() {
                                     dec.Label{AssignTo: &app.lblUpdate, Visible: false, TextColor: colBad, Font: fontUIBold},
                                     dec.Label{AssignTo: &app.lblLauncherUpd, Visible: false, TextColor: colWarn, Font: fontUIBold},
                                     dec.VSpacer{Size: 4},
-                                    framedBtn(&app.dlBtn, colContent, nil, "СКАЧАТЬ КЛИЕНТ", wfBigDL, colWhite, colTextDim, 44, 0, true, dlHandler),
-                                    framedBtn(&app.cancelBtn, colContent, nil, "ОТМЕНА", wfBold, colBad, colBad, 36, 0, false, cancelHandler),
-                                    framedBtn(&app.launcherBtn, colContent, nil, "ОБНОВИТЬ ЛАУНЧЕР", wfBold, colWarn, colTextDim, 36, 0, false, launcherHandler),
+                                    // кнопки фиксированной ширины по центру: два HSpacer
+                                    // делят лишнее место пополам и не дают VBox
+                                    // растянуть кнопку на всю ширину страницы
+                                    dec.Composite{
+                                        Layout: dec.HBox{MarginsZero: true, SpacingZero: true},
+                                        Children: []dec.Widget{
+                                            dec.HSpacer{},
+                                            framedBtn(&app.dlBtn, colContent, nil, "СКАЧАТЬ КЛИЕНТ", wfBigDL, colWhite, colTextDim, 44, 340, 0, true, dlHandler),
+                                            dec.HSpacer{},
+                                        },
+                                    },
+                                    dec.Composite{
+                                        Layout: dec.HBox{MarginsZero: true, SpacingZero: true},
+                                        Children: []dec.Widget{
+                                            dec.HSpacer{},
+                                            framedBtn(&app.cancelBtn, colContent, nil, "ОТМЕНА", wfBold, colBad, colBad, 36, 340, 0, false, cancelHandler),
+                                            dec.HSpacer{},
+                                        },
+                                    },
+                                    dec.Composite{
+                                        Layout: dec.HBox{MarginsZero: true, SpacingZero: true},
+                                        Children: []dec.Widget{
+                                            dec.HSpacer{},
+                                            framedBtn(&app.launcherBtn, colContent, nil, "ОБНОВИТЬ ЛАУНЧЕР", wfBold, colWarn, colTextDim, 36, 340, 0, false, launcherHandler),
+                                            dec.HSpacer{},
+                                        },
+                                    },
                                     dec.VSpacer{Size: 4},
                                     dec.CustomWidget{
                                         AssignTo:            &app.pb,
@@ -1668,7 +2027,7 @@ func main() {
                                     },
                                     dec.VSpacer{StretchFactor: 1},
                                     dec.Label{
-                                        Text:      "Архив ~30 ГБ, распаковка в папку игры. Отмена не теряет прогресс.",
+                                        Text:      "Архив скачается, распакуется и удалится сам. Отмена не теряет прогресс.",
                                         TextColor: colTextDim,
                                         Font:      fontSubtitle,
                                     },
@@ -1721,6 +2080,25 @@ func main() {
                     },
                 },
             },
+            // ─── полоса обновления (внизу, над строкой статуса): видна, когда в
+            // servers.json версия новее текущей сборки — в том числе после
+            // отказа («Нет») в стартовом диалоге обновления. Клик запускает
+            // самообновление.
+            dec.CustomWidget{
+                AssignTo:            &app.updateBar,
+                Visible:             false,
+                Background:          dB(colBg),
+                MinSize:             dec.Size{Height: 34},
+                MaxSize:             dec.Size{Height: 34},
+                InvalidatesOnResize: true,
+                PaintMode:           dec.PaintBuffered,
+                PaintPixels:         updateBarPaint(&app.updateBar),
+                OnMouseDown: func(x, y int, b walk.MouseButton) {
+                    if b == walk.LeftButton {
+                        go app.updateLauncher()
+                    }
+                },
+            },
             // ─── строка статуса (внизу окна, общая для всех вкладок).
             // HSpacer делает композит greedy по горизонтали: без него его ширина
             // равна ширине текста, и строка статуса висит по центру окна.
@@ -1759,7 +2137,7 @@ func main() {
     // курсор-рука на кликабельных элементах
     hand := walk.CursorHand()
     for _, w := range []*walk.CustomWidget{
-        app.playBtn, app.dlBtn, app.cancelBtn, app.launcherBtn,
+        app.playBtn, app.dlBtn, app.cancelBtn, app.launcherBtn, app.updateBar,
         app.tabNews, app.tabDl, app.tabSrv,
         app.discordBtn, app.telegramBtn, app.settingsBtn, app.refreshBtn,
     } {
