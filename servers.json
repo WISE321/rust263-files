@@ -2,7 +2,7 @@
   "servers": [
     {
       "name": "Rust 263 Private",
-      "host": "127.0.0.1",
+      "host": "138.124.184.116",
       "port": 28015
     }
   ],
@@ -10,7 +10,8 @@
   "downloadMirrors": [
     "https://gofile.io/d/GKpIhze3"
   ],
-  "clientVersion": "",
+  "clientManifest": "https://raw.githubusercontent.com/WISE321/rust263-files/main/client-manifest.json",
+  "clientVersion": "263",
   "notice": "",
   "discord": "",
   "telegram": "",
