@@ -1,0 +1,1713 @@
+// Rust 263 Launcher — лаунчер приватного сервера Rust (билд 263).
+// Компоновка как у референс-лаунчера (Tirify-стиль), но БЕЗ правой панели:
+// слева — меню с секциями РАЗДЕЛЫ (СЕРВЕРА / НОВОСТИ / ЗАГРУЗКИ) и ПРОЧЕЕ
+// (DISCORD, TELEGRAM, ОБНОВИТЬ, НАСТРОЙКИ), справа — контент: шапка с поиском,
+// список карточек серверов с чипами и пилюлей игроков, внизу градиентная
+// ИГРАТЬ с чипом версии. Палитра красно-оранжевая вместо фиолетовой.
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"embed"
+
+	"rust263launcher/a2s"
+
+	"github.com/lxn/walk"
+	dec "github.com/lxn/walk/declarative"
+)
+
+// ---------------------------------------------------------------- палитра
+
+// buildDate — версия сборки (видна внизу меню, сравнивается с launcherVersion
+// из servers.json). Это var специально: GitHub Actions при сборке
+// переопределяет её через -ldflags "-X main.buildDate=ДАТА".
+var buildDate = "27.01.2025"
+
+const (
+	maxServers = 8
+
+	// defaultServersURL — конфиг по умолчанию (GitHub-репозиторий админа).
+	// Для смены хостинга достаточно поменять этот URL или поле в настройках.
+	defaultServersURL = "https://raw.githubusercontent.com/WISE321/rust263-files/main/servers.json"
+
+	// defaultNewsURL — новости вкладки НОВОСТИ (правятся на GitHub).
+	defaultNewsURL = "https://raw.githubusercontent.com/WISE321/rust263-files/main/news.json"
+)
+
+// logoPNG — логотип лаунчера, вшивается в exe на этапе сборки (go:embed).
+
+//go:embed assets/logo.png
+var logoPNG []byte
+
+// iconFS — иконки интерфейса, вшиты в exe.
+
+//go:embed assets/icons/*.png
+var iconFS embed.FS
+
+var (
+	// Схема v4 (как у референс-лаунчера, правая панель удалена): тёмное окно,
+	// слева — меню с секциями, справа — контент со списком карточек; карточки
+	// тёмные с тонкой обводкой (выбранная — яркая оранжево-красная), чипы с
+	// тёмно-оранжевой заливкой, нижняя ИГРАТЬ — градиентная (фреймы см.
+	// loadFrames). Палитра красно-оранжевая вместо фиолетовой у референса.
+	colBg       = walk.RGB(0x0A, 0x0A, 0x0C) // фон окна
+	colSide     = walk.RGB(0x0C, 0x0C, 0x0F) // левое меню
+	colContent  = walk.RGB(0x12, 0x10, 0x11) // зона контента
+	colInk      = walk.RGB(0x14, 0x11, 0x12) // поиск/новости
+	colCard     = walk.RGB(0x1B, 0x14, 0x16) // карточка сервера (фрейм card)
+	colCardSel  = walk.RGB(0x22, 0x17, 0x13) // выбранная карточка
+	colPill     = walk.RGB(0x2A, 0x18, 0x10) // пилюля игроков
+	colChip     = walk.RGB(0x2E, 0x1A, 0x10) // чипы (карта/пинг/IP)
+	colMenuSel  = walk.RGB(0x24, 0x17, 0x13) // выбранный пункт меню
+	colChipDark = walk.RGB(0x1A, 0x0D, 0x08) // чип версии на ИГРАТЬ
+	colTrack    = walk.RGB(0x17, 0x10, 0x0A) // колея прогресса
+	colBtnDark  = walk.RGB(0x10, 0x10, 0x13) // чёрные кнопки
+	colAccent   = walk.RGB(0xCE, 0x42, 0x2B) // ржавый (фирменный Rust)
+	colAccentHi = walk.RGB(0xE8, 0x61, 0x1A) // ржавый ярче
+	colGradEnd  = walk.RGB(0xB0, 0x26, 0x1A) // красный — конец градиента
+	colText     = walk.RGB(0xEA, 0xE8, 0xE4)
+	colTextDim  = walk.RGB(0xA8, 0xA2, 0x98)
+	colOk       = walk.RGB(0x71, 0xC1, 0x4B) // онлайн
+	colBad      = walk.RGB(0xD9, 0x4B, 0x3B) // оффлайн / предупреждение
+	colWarn     = walk.RGB(0xE2, 0xA5, 0x2E) // объявления
+	colOnYellow = walk.RGB(0x26, 0x1B, 0x08) // тёмный текст на жёлтой карточке
+	colWhite    = walk.RGB(0xFF, 0xFF, 0xFF)
+)
+
+// loadLogo декодирует вшитый PNG в walk.Bitmap (nil — если что-то пошло не так,
+// тогда показываем текстовый логотип).
+func loadLogo() *walk.Bitmap {
+	img, err := png.Decode(bytes.NewReader(logoPNG))
+	if err != nil {
+		return nil
+	}
+	b, err := walk.NewBitmapFromImageForDPI(img, 96)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// loadIcons вшитые иконки интерфейса (имя -> Bitmap).
+func loadIcons() map[string]*walk.Bitmap {
+	m := make(map[string]*walk.Bitmap)
+	entries, err := iconFS.ReadDir("assets/icons")
+	if err != nil {
+		return m
+	}
+	for _, e := range entries {
+		name := strings.TrimSuffix(e.Name(), ".png")
+		data, err := iconFS.ReadFile("assets/icons/" + e.Name())
+		if err != nil {
+			continue
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			continue
+		}
+		if b, err := walk.NewBitmapFromImageForDPI(img, 96); err == nil {
+			m[name] = b
+		}
+	}
+	return m
+}
+
+// ---------------------------------------------------------------- PNG-фреймы
+
+//go:embed assets/frames/*.png
+var frameFS embed.FS
+
+// frames — заготовки карточек/кнопок/прогресса: скруглённые прямоугольники
+// (карточка тёмная с обводкой, ИГРАТЬ с градиентной заливкой, чёрные кнопки
+// с градиентной обводкой); углы прозрачные. Ключи: card, card_sel, play,
+// btn, track, fill.
+var frames = map[string]*walk.Bitmap{}
+
+func loadFrames() {
+	entries, err := frameFS.ReadDir("assets/frames")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		data, err := frameFS.ReadFile("assets/frames/" + e.Name())
+		if err != nil {
+			continue
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			continue
+		}
+		if b, err := walk.NewBitmapFromImageForDPI(img, 96); err == nil {
+			frames[strings.TrimSuffix(e.Name(), ".png")] = b
+		}
+	}
+}
+
+// шрифты для Paint-отрисовки (создаются до построения UI)
+var (
+	wfUI    *walk.Font // обычный 9pt
+	wfBold  *walk.Font // полужирный 9pt
+	wfName  *walk.Font // имя сервера на карточке
+	wfChip  *walk.Font // чипы
+	wfPill  *walk.Font // пилюля игроков
+	wfMenu  *walk.Font // пункты левого меню
+	wfCard  *walk.Font // резерв: полужирный 10pt
+	wfBig   *walk.Font // ИГРАТЬ
+	wfBigDL *walk.Font // СКАЧАТЬ КЛИЕНТ
+)
+
+// кисти для Paint (пилюля, чипы, подложка меню, чип версии)
+var (
+	brushPill     walk.Brush
+	brushAccentHi walk.Brush
+	brushChip     walk.Brush
+	brushChipDark walk.Brush
+	brushMenuSel  walk.Brush
+)
+
+func initPaint() {
+	mk := func(family string, pt int, style walk.FontStyle) *walk.Font {
+		f, err := walk.NewFont(family, pt, style)
+		if err != nil {
+			panic(err)
+		}
+		return f
+	}
+	wfUI = mk("Segoe UI", 9, 0)
+	wfBold = mk("Segoe UI", 9, walk.FontBold)
+	wfName = mk("Segoe UI", 11, walk.FontBold)
+	wfChip = mk("Segoe UI", 8, 0)
+	wfPill = mk("Segoe UI", 9, walk.FontBold)
+	wfMenu = mk("Segoe UI", 10, 0)
+	wfCard = mk("Segoe UI", 10, walk.FontBold)
+	wfBig = mk("Arial Black", 15, walk.FontBold)
+	wfBigDL = mk("Arial Black", 13, walk.FontBold)
+	brushPill = mustBrush(colPill)
+	brushAccentHi = mustBrush(colAccentHi)
+	brushChip = mustBrush(colChip)
+	brushChipDark = mustBrush(colChipDark)
+	brushMenuSel = mustBrush(colMenuSel)
+}
+
+func mustBrush(c walk.Color) walk.Brush {
+	b, err := walk.NewSolidColorBrush(c)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// decBrush адаптирует walk.Brush к declarative.Brush для UI-литералов
+// (поле Background у виджетов declarative требует свой интерфейс с Create).
+type decBrush struct{ b walk.Brush }
+
+func (w decBrush) Create() (walk.Brush, error) { return w.b, nil }
+
+func dB(c walk.Color) decBrush { return decBrush{mustBrush(c)} }
+
+// runtime-кисти для SetBackground (вкладки, карточки)
+var (
+	brushCard    = mustBrush(colCard)
+	brushCardSel = mustBrush(colCardSel)
+	brushAccent  = mustBrush(colAccent)
+	brushBtnDark = mustBrush(colBtnDark)
+)
+
+var (
+	fontTitle    = dec.Font{Family: "Arial Black", PointSize: 16}
+	fontHeader   = dec.Font{Family: "Segoe UI", PointSize: 14, Bold: true}
+	fontSection  = dec.Font{Family: "Segoe UI", PointSize: 8, Bold: true}
+	fontSubtitle = dec.Font{Family: "Segoe UI", PointSize: 8}
+	fontUI       = dec.Font{Family: "Segoe UI", PointSize: 9}
+	fontUIBold   = dec.Font{Family: "Segoe UI", PointSize: 9, Bold: true}
+)
+
+// ---------------------------------------------------------------- модель
+
+type Settings struct {
+	GameDir     string `json:"gameDir"`
+	DownloadURL string `json:"downloadUrl"`
+	ServersURL  string `json:"serversUrl"`
+	NewsURL     string `json:"newsUrl"`    // свой news.json (пусто = вшитый GitHub)
+	LastServer  string `json:"lastServer"` // host:port последнего сервера
+}
+
+type cardWidgets struct {
+	root    *walk.CustomWidget
+	name    string // данные карточки рисуются в Paint (см. serverCard)
+	chips   []string
+	players string
+	dotCol  walk.Color
+	shown   bool // есть ли строка данных (участвует в поиске)
+}
+
+type App struct {
+	mw             *walk.MainWindow
+	status         *walk.Label
+	playersLbl     *walk.Label
+	lblUpdate      *walk.Label
+	lblLauncherUpd *walk.Label
+	verLocal       *walk.Label
+	verRemote      *walk.Label
+	newsEdit       *walk.TextEdit
+	searchEdit     *walk.LineEdit // поиск по серверам в шапке
+	logoView       *walk.ImageView
+	logoText       *walk.Label
+	pb             *walk.CustomWidget
+	playBtn        *walk.CustomWidget
+	dlBtn          *walk.CustomWidget
+	cancelBtn      *walk.CustomWidget
+	launcherBtn    *walk.CustomWidget // «ОБНОВИТЬ ЛАУНЧЕР» (видна при апдейте)
+
+	// вкладки и сайдбар
+	pageNews, pageDl, pageSrv *walk.Composite
+	tabNews, tabDl, tabSrv    *walk.CustomWidget
+	discordBtn, telegramBtn   *walk.CustomWidget
+	settingsBtn, refreshBtn   *walk.CustomWidget
+
+	cards [maxServers]cardWidgets
+
+	settings  Settings
+	servers   []a2s.Server
+	state     map[int]a2s.ServerInfo
+	remote    a2s.Config     // конфиг с сервера: downloadUrl, notice, clientVersion, discord, telegram
+	newsItems []a2s.NewsItem // новости из news.json (GitHub, правятся админом)
+	busy      int32          // 1 = идёт скачивание
+	cancelDL  atomic.Bool
+	mu        sync.Mutex // защищает servers, state и remote
+
+	selIdx       int
+	activeTab    string // news | dl | srv
+	filter       string // поиск по имени сервера (шапка СЕРВЕРА), нижний регистр
+	lastPct      int32
+	lastClick    time.Time
+	lastClickIdx int
+}
+
+var defaultServers = []a2s.Server{
+	{Name: "Rust 263 Private", Host: "127.0.0.1", Port: 28015},
+}
+
+// ---------------------------------------------------------------- пути/файлы
+
+func appDir() string {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "."
+	}
+	return filepath.Join(base, "Rust263Launcher")
+}
+
+func settingsPath() string     { return filepath.Join(appDir(), "settings.json") }
+func serversCachePath() string { return filepath.Join(appDir(), "servers_cache.json") }
+
+// versionFilePath — метка версии клиента, лаунчер записывает её после
+// успешной распаковки и сверяет с clientVersion из servers.json.
+func versionFilePath(dir string) string { return filepath.Join(dir, "client_version.txt") }
+
+func localVersion(dir string) string {
+	data, err := os.ReadFile(versionFilePath(dir))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func loadSettings() Settings {
+	s := Settings{GameDir: `C:\Rust263`, ServersURL: defaultServersURL}
+	data, err := os.ReadFile(settingsPath())
+	if err == nil {
+		_ = json.Unmarshal(data, &s)
+	}
+	if s.ServersURL == "" { // миграция старых settings.json
+		s.ServersURL = defaultServersURL
+	}
+	return s
+}
+
+func saveSettings(s Settings) error {
+	_ = os.MkdirAll(appDir(), 0o755)
+	data, _ := json.MarshalIndent(s, "", "  ")
+	return os.WriteFile(settingsPath(), data, 0o644)
+}
+
+func loadConfig(a *App) a2s.Config {
+	if cfg, ok := a2s.FetchConfig(a.settings.ServersURL); ok {
+		_ = os.WriteFile(serversCachePath(), mustJSON(cfg), 0o644)
+		return cfg
+	}
+	if data, err := os.ReadFile(serversCachePath()); err == nil {
+		if cfg, err := a2s.ParseConfig(data); err == nil {
+			return cfg
+		}
+	}
+	return a2s.Config{Servers: defaultServers}
+}
+
+// effectiveDownloadURL: ссылка из JSON (пульт админа) приоритетнее локальной —
+// при переезде на хостинг игрокам ничего менять не нужно.
+func (a *App) effectiveDownloadURL() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.remote.DownloadURL != "" {
+		return a.remote.DownloadURL
+	}
+	return a.settings.DownloadURL
+}
+
+func (a *App) effectiveVersion() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.remote.ClientVersion
+}
+
+func mustJSON(v interface{}) []byte {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return b
+}
+
+// ---------------------------------------------------------------- Steam/запуск
+
+func steamRunning() bool {
+	out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq steam.exe", "/NH").Output()
+	if err != nil {
+		return true // не смогли проверить — не пугаем игрока
+	}
+	return strings.Contains(strings.ToLower(string(out)), "steam.exe")
+}
+
+func openURL(url string) error {
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}
+
+func (a *App) saveLastServer(srv a2s.Server) {
+	a.settings.LastServer = net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))
+	_ = saveSettings(a.settings)
+}
+
+func (a *App) play(srv a2s.Server) {
+	if atomic.LoadInt32(&a.busy) == 1 {
+		a.syncStatus("Дождитесь окончания скачивания.")
+		return
+	}
+	exe := filepath.Join(a.settings.GameDir, "RustClient.exe")
+	if _, err := os.Stat(exe); err != nil {
+		r := walk.MsgBox(a.mw, "Клиент не найден",
+			fmt.Sprintf("RustClient.exe не найден в папке:\n%s\n\nСкачать клиент сейчас?", a.settings.GameDir),
+			walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
+		if r == walk.DlgCmdYes {
+			a.startDownload()
+		}
+		return
+	}
+	if !steamRunning() {
+		r := walk.MsgBox(a.mw, "Steam не запущен",
+			"Для игры нужен запущенный Steam и лицензия Rust.\nОткрыть Steam сейчас?",
+			walk.MsgBoxYesNo|walk.MsgBoxIconWarning)
+		if r == walk.DlgCmdYes {
+			_ = exec.Command("cmd", "/c", "start", "", "steam://open/main").Start()
+		}
+	}
+	a.saveLastServer(srv)
+	cmd := exec.Command(exe, "+connect", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)))
+	cmd.Dir = a.settings.GameDir
+	if err := cmd.Start(); err != nil {
+		walk.MsgBox(a.mw, "Ошибка", "Не удалось запустить игру: "+err.Error(), walk.MsgBoxIconError)
+		return
+	}
+	a.syncStatus("Игра запускается и подключается к " + srv.Host + ":" + strconv.Itoa(srv.Port))
+}
+
+func (a *App) copyIP(idx int) {
+	srv, ok := a.serverAt(idx)
+	if !ok {
+		return
+	}
+	addr := net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))
+	if err := walk.Clipboard().SetText(addr); err == nil {
+		a.syncStatus("IP скопирован в буфер: " + addr)
+	}
+}
+
+// openLink — кликабельные ссылки на Discord и Telegram (из servers.json).
+func (a *App) openLink(kind string) {
+	a.mu.Lock()
+	var url string
+	if kind == "discord" {
+		url = strings.TrimSpace(a.remote.Discord)
+	} else {
+		url = strings.TrimSpace(a.remote.Telegram)
+	}
+	a.mu.Unlock()
+	name := "Discord"
+	if kind != "discord" {
+		name = "Telegram"
+	}
+	if url == "" {
+		a.syncStatus("Ссылка на " + name + " появится позже.")
+		return
+	}
+	if err := openURL(url); err == nil {
+		a.syncStatus("Открываю " + name + "…")
+	} else {
+		a.syncStatus("Не удалось открыть ссылку: " + err.Error())
+	}
+}
+
+// ---------------------------------------------------------------- вкладки
+
+// applyTabUI — переключение страниц (UI-поток). Вкладки перекрашиваются
+// в Paint (активная — с градиентной заливкой), поэтому их Invalidate.
+func (a *App) applyTabUI(tab string) {
+	a.activeTab = tab
+	if a.pageNews == nil {
+		return
+	}
+	a.pageNews.SetVisible(tab == "news")
+	a.pageDl.SetVisible(tab == "dl")
+	a.pageSrv.SetVisible(tab == "srv")
+	for _, w := range []*walk.CustomWidget{a.tabNews, a.tabDl, a.tabSrv} {
+		if w != nil {
+			w.Invalidate()
+		}
+	}
+}
+
+func (a *App) switchTab(tab string) {
+	a.mw.Synchronize(func() { a.applyTabUI(tab) })
+}
+
+// ---------------------------------------------------------------- карточки серверов
+
+type cardRow struct {
+	dotCol  walk.Color
+	name    string
+	chips   []string // статус / карта / пинг / IP (как чипы в референсе)
+	players string
+}
+
+// serverAt возвращает сервер по индексу (с защитой от выхода за границы).
+func (a *App) serverAt(idx int) (a2s.Server, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx < 0 || idx >= len(a.servers) {
+		idx = 0
+	}
+	if idx >= len(a.servers) {
+		return a2s.Server{}, false
+	}
+	return a.servers[idx], true
+}
+
+func (a *App) cardClicked(idx int) {
+	now := time.Now()
+	dbl := idx == a.lastClickIdx && now.Sub(a.lastClick) < 450*time.Millisecond
+	a.lastClick, a.lastClickIdx = now, idx
+	a.selIdx = idx
+	a.applySelUI()
+	if dbl {
+		if srv, ok := a.serverAt(idx); ok {
+			a.play(srv)
+		}
+	}
+}
+
+func (a *App) applySelUI() {
+	for i := range a.cards {
+		if a.cards[i].root != nil {
+			a.cards[i].root.Invalidate() // рамка/подсветка выбранной — в Paint
+		}
+	}
+}
+
+// syncCards собирает строки карточек (в фоновом потоке) и рисует их в UI.
+func (a *App) syncCards() {
+	a.mu.Lock()
+	rows := make([]cardRow, 0, len(a.servers))
+	total, maxP := 0, 0
+	for i := range a.servers {
+		st, ok := a.state[i]
+		ipChip := "IP " + a.servers[i].Host + ":" + strconv.Itoa(a.servers[i].Port)
+		r := cardRow{dotCol: colTextDim, name: a.servers[i].Name, players: "—"}
+		switch {
+		case !ok:
+			r.chips = []string{"проверка…", ipChip}
+		case st.Online && st.Players >= 0:
+			r.dotCol = colOk
+			r.players = fmt.Sprintf("%d/%d", st.Players, st.Max)
+			r.chips = []string{"● онлайн"}
+			if st.Map != "" {
+				r.chips = append(r.chips, st.Map)
+			}
+			if st.PingMs > 0 {
+				r.chips = append(r.chips, fmt.Sprintf("%d мс", st.PingMs))
+			}
+			r.chips = append(r.chips, ipChip)
+			total += st.Players
+			if st.Max > 0 {
+				maxP += st.Max
+			}
+		case st.Online:
+			r.dotCol = colOk
+			r.players = "?"
+			r.chips = []string{"● онлайн", ipChip}
+		default:
+			r.dotCol = colBad
+			r.chips = []string{"● не в сети", ipChip}
+		}
+		rows = append(rows, r)
+	}
+	a.mu.Unlock()
+	a.mw.Synchronize(func() { a.applyCardsUI(rows, total, maxP) })
+}
+
+// applyCardsUI выполняется в UI-потоке: обновляет данные карточек и
+// перерисовывает их (само рисование — в Paint из serverCard).
+func (a *App) applyCardsUI(rows []cardRow, total, maxP int) {
+	for i := range a.cards {
+		c := &a.cards[i]
+		if c.root == nil {
+			continue
+		}
+		if i < len(rows) {
+			c.shown = true
+			c.name = rows[i].name
+			c.chips = rows[i].chips
+			c.players = rows[i].players
+			c.dotCol = rows[i].dotCol
+			c.root.SetVisible(a.filter == "" || strings.Contains(strings.ToLower(rows[i].name), a.filter))
+		} else {
+			c.shown = false
+			c.root.SetVisible(false)
+		}
+		c.root.Invalidate()
+	}
+	if a.playersLbl != nil {
+		a.playersLbl.SetText(fmt.Sprintf("в сети: %d/%d", total, maxP))
+	}
+}
+
+// setFilter — поиск по имени сервера из шапки вкладки СЕРВЕРА (UI-поток).
+func (a *App) setFilter(q string) {
+	a.filter = strings.ToLower(strings.TrimSpace(q))
+	for i := range a.cards {
+		c := &a.cards[i]
+		if c.root == nil {
+			continue
+		}
+		c.root.SetVisible(c.shown && (a.filter == "" || strings.Contains(strings.ToLower(c.name), a.filter)))
+	}
+}
+
+// ---------------------------------------------------------------- обновление списка
+
+func (a *App) refreshServers() {
+	a.mu.Lock()
+	a.remote = loadConfig(a)
+	remoteCfg := a.remote // снимок для работы вне блокировки
+	a.servers = a.remote.Servers
+	if len(a.servers) == 0 {
+		a.servers = defaultServers
+	}
+	a.state = make(map[int]a2s.ServerInfo)
+	// восстановить выбор последнего сервера
+	sel := 0
+	if a.settings.LastServer != "" {
+		for i, s := range a.servers {
+			if net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) == a.settings.LastServer {
+				sel = i
+				break
+			}
+		}
+	}
+	a.selIdx = sel
+	a.mu.Unlock()
+
+	// новости: newsUrl из конфига -> из настроек -> вшитый GitHub
+	newsURL := remoteCfg.NewsURL
+	if newsURL == "" {
+		newsURL = a.settings.NewsURL
+	}
+	if newsURL == "" {
+		newsURL = defaultNewsURL
+	}
+	if items, ok := a2s.FetchNews(newsURL); ok {
+		a.mu.Lock()
+		a.newsItems = items
+		a.mu.Unlock()
+	}
+
+	a.syncVersions()
+	a.syncNews()
+	a.syncCards()
+
+	var wg sync.WaitGroup
+	for i := range a.servers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			a.mu.Lock()
+			srv := a.servers[i]
+			a.mu.Unlock()
+
+			info, err := a2s.QueryA2S(srv.Host, srv.Port, 3*time.Second)
+
+			a.mu.Lock()
+			if err == nil {
+				a.state[i] = *info
+			} else {
+				a.state[i] = a2s.ServerInfo{Online: false}
+			}
+			a.mu.Unlock()
+			a.syncCards()
+		}(i)
+	}
+	wg.Wait()
+}
+
+// ---------------------------------------------------------------- новости/версии
+
+// syncVersions — строки «установлена/актуальная» на вкладке ЗАГРУЗКИ плюс
+// блок «доступна новая версия лаунчера» (launcherVersion из servers.json).
+func (a *App) syncVersions() {
+	a.mu.Lock()
+	remote := a.remote.ClientVersion
+	lURL, lVer := a.remote.LauncherURL, a.remote.LauncherVersion
+	a.mu.Unlock()
+	local := localVersion(a.settings.GameDir)
+	upd := lURL != "" && lVer != "" && lVer != buildDate
+	a.mw.Synchronize(func() {
+		if a.verLocal != nil {
+			if local == "" {
+				a.verLocal.SetText("Установленная версия: клиент не установлен")
+			} else {
+				a.verLocal.SetText("Установленная версия: " + local)
+			}
+		}
+		if a.verRemote != nil {
+			if remote == "" {
+				a.verRemote.SetText("Актуальная версия: — (не задана в servers.json)")
+			} else {
+				a.verRemote.SetText("Актуальная версия: " + remote)
+			}
+		}
+		if a.lblUpdate != nil {
+			a.lblUpdate.SetVisible(remote != "" && local != remote)
+		}
+		if a.lblLauncherUpd != nil {
+			if upd {
+				a.lblLauncherUpd.SetText("Доступна новая версия ЛАУНЧЕРА (" + lVer + ") — жми «ОБНОВИТЬ ЛАУНЧЕР», лаунчер обновится сам.")
+				a.lblLauncherUpd.SetVisible(true)
+			} else {
+				a.lblLauncherUpd.SetVisible(false)
+			}
+		}
+		if a.launcherBtn != nil {
+			a.launcherBtn.SetVisible(upd)
+		}
+	})
+}
+
+// syncNews — текст вкладки НОВОСТИ (объявление + версия + справка).
+func (a *App) syncNews() {
+	a.mu.Lock()
+	cfg := a.remote
+	items := a.newsItems
+	a.mu.Unlock()
+
+	var b strings.Builder
+	if cfg.ClientVersion != "" && localVersion(a.settings.GameDir) != cfg.ClientVersion {
+		b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
+			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
+	}
+	if cfg.LauncherURL != "" && cfg.LauncherVersion != "" && cfg.LauncherVersion != buildDate {
+		b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + cfg.LauncherVersion +
+			"). Вкладка «ЗАГРУЗКИ» → «ОБНОВИТЬ ЛАУНЧЕР» — он заменится сам.\n\n")
+	}
+	if len(items) > 0 {
+		for _, n := range items {
+			b.WriteString("■ ")
+			if n.Date != "" {
+				b.WriteString("[" + n.Date + "] ")
+			}
+			b.WriteString(n.Title + "\n")
+			if n.Text != "" {
+				b.WriteString(n.Text + "\n")
+			}
+			b.WriteString("\n")
+		}
+	} else if cfg.Notice != "" {
+		b.WriteString(cfg.Notice + "\n\n")
+	} else {
+		b.WriteString("Новостей пока нет.\n\n")
+	}
+	b.WriteString("— подключение: вкладка «СЕРВЕРА», выбери сервер и жми ИГРАТЬ (нужен запущенный Steam и лицензия Rust);\n" +
+		"— установка и обновление клиента: вкладка «ЗАГРУЗКИ»;\n" +
+		"— наш Discord и Telegram — кнопки в левом меню;\n" +
+		"— статус серверов обновляется раз в минуту, IP можно скопировать кнопкой «IP» на карточке.\n\n" +
+		"Сборка лаунчера: " + buildDate)
+	text := b.String()
+	a.mw.Synchronize(func() {
+		if a.newsEdit != nil {
+			a.newsEdit.SetText(text)
+		}
+	})
+}
+
+// ---------------------------------------------------------------- обновление лаунчера
+
+// launcherUpdateReady — есть ли обновление самого лаунчера: в servers.json
+// заданы launcherUrl + launcherVersion, и версия не совпадает с этой сборкой.
+func (a *App) launcherUpdateReady() (url, want string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.remote.LauncherURL == "" || a.remote.LauncherVersion == "" ||
+		a.remote.LauncherVersion == buildDate {
+		return "", ""
+	}
+	return a.remote.LauncherURL, a.remote.LauncherVersion
+}
+
+// downloadToFile — GET в файл с колбэком прогресса (для самообновления).
+func downloadToFile(url, dst string, onProgress func(done, total int64)) error {
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	total := resp.ContentLength
+	var done int64
+	buf := make([]byte, 256*1024)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			done += int64(n)
+			if onProgress != nil && total > 0 && done/(8*1024*1024) != (done-int64(n))/(8*1024*1024) {
+				onProgress(done, total) // каждые ~8 МБ
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// updateLauncher — самообновление без переустановки: качаем новый exe рядом
+// с текущим, переименовываем запущенный файл (Windows это разрешает), кладём
+// новый на его место и перезапускаемся. Если файл переименовать не удалось
+// (нет прав) — новый exe кладётся рядом как Rust263Launcher_new.exe.
+func (a *App) updateLauncher() {
+	if !atomic.CompareAndSwapInt32(&a.busy, 0, 1) {
+		a.syncStatus("Дождитесь завершения текущей загрузки.")
+		return
+	}
+	defer atomic.StoreInt32(&a.busy, 0)
+
+	url, want := a.launcherUpdateReady()
+	if url == "" {
+		a.syncStatus("Обновление не найдено — нажми «ОБНОВИТЬ» и попробуй снова.")
+		return
+	}
+	// GitHub raw кэширует файлы в CDN до ~5 минут: после замены exe в репо
+	// можно получить старый. Для raw-ссылок добавляем параметр-бастер —
+	// CDN отдаёт свежий файл; другие хостинги не трогаем.
+	if strings.Contains(url, "raw.githubusercontent.com") && !strings.Contains(url, "?") {
+		url += fmt.Sprintf("?nocache=%d", time.Now().Unix())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось определить путь exe: "+err.Error(), walk.MsgBoxIconError)
+		return
+	}
+	dir := filepath.Dir(exe)
+	tmp := filepath.Join(dir, "Rust263Launcher.update")
+
+	a.syncStatus("Скачиваю обновление лаунчера…")
+	if err := downloadToFile(url, tmp, func(done, total int64) {
+		a.syncStatus(fmt.Sprintf("Скачиваю обновление лаунчера: %d МБ / %d МБ", done/1024/1024, total/1024/1024))
+	}); err != nil {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось скачать новый exe:\n"+err.Error(), walk.MsgBoxIconError)
+		return
+	}
+	if fi, ferr := os.Stat(tmp); ferr != nil || fi.Size() < 2*1024*1024 {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера",
+			"Скачанный файл слишком мал — по ссылке не exe-файл.\nПроверь launcherUrl в servers.json.",
+			walk.MsgBoxIconWarning)
+		return
+	}
+	old := filepath.Join(dir, "Rust263Launcher_old.exe")
+	_ = os.Remove(old)
+	if rerr := os.Rename(exe, old); rerr != nil {
+		// текущий файл не переименовался (права/антивирус) — кладём новый рядом
+		final := filepath.Join(dir, "Rust263Launcher_new.exe")
+		_ = os.Remove(final)
+		if err2 := os.Rename(tmp, final); err2 == nil {
+			walk.MsgBox(a.mw, "Обновление скачано",
+				"Новая версия ("+want+") лежит рядом:\n"+final+"\n\nЗапусти её — старый файл можно удалить.",
+				walk.MsgBoxIconInformation)
+			return
+		}
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось записать новый exe: "+rerr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	if rerr := os.Rename(tmp, exe); rerr != nil {
+		_ = os.Rename(old, exe) // откат: возвращаем рабочий файл на место
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось подменить exe: "+rerr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	a.syncStatus("Обновление готово, перезапускаюсь…")
+	cmd := exec.Command(exe)
+	cmd.Dir = dir
+	if serr := cmd.Start(); serr != nil {
+		walk.MsgBox(a.mw, "Обновление готово",
+			"Новая версия ("+want+") скачана:\n"+exe+"\n\nЗапусти её вручную.", walk.MsgBoxIconInformation)
+		return
+	}
+	os.Exit(0) // новый экземпляр уже стартовал — этот закрывается
+}
+
+// ---------------------------------------------------------------- настройки
+
+func (a *App) openSettings() {
+	var dlg *walk.Dialog
+	var leDir, leURL, leServers, leNews *walk.LineEdit
+
+	_, runErr := (dec.Dialog{
+		AssignTo:   &dlg,
+		Title:      "Настройки",
+		Background: dB(colSide),
+		MinSize:    dec.Size{Width: 500, Height: 400},
+		Layout:     dec.VBox{},
+		Children: []dec.Widget{
+			dec.Label{Text: "Папка игры (куда скачан клиент):", TextColor: colText},
+			dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`},
+			dec.VSpacer{Size: 6},
+			dec.Label{Text: "Ссылка на ZIP-архив клиента (~30 ГБ):", TextColor: colText},
+			dec.LineEdit{AssignTo: &leURL, Text: a.settings.DownloadURL, CueBanner: "https://..."},
+			dec.VSpacer{Size: 6},
+			dec.Label{Text: "Ссылка на список серверов (JSON):", TextColor: colText},
+			dec.LineEdit{AssignTo: &leServers, Text: a.settings.ServersURL, CueBanner: defaultServersURL},
+			dec.Label{Text: "По умолчанию: " + defaultServersURL, TextColor: colTextDim, Font: fontSubtitle},
+			dec.VSpacer{Size: 6},
+			dec.Label{Text: "Ссылка на новости (news.json):", TextColor: colText},
+			dec.LineEdit{AssignTo: &leNews, Text: a.settings.NewsURL, CueBanner: defaultNewsURL},
+			dec.Label{Text: "Новости правятся в репозитории — это поле можно не менять.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: `Формат JSON: {"servers":[{"name":"Имя","host":"IP","port":28015}]}`, TextColor: colTextDim},
+			dec.Label{Text: `Необязательные поля JSON: "downloadUrl" (приоритетнее ссылки выше), "clientVersion", "notice", "discord", "telegram".`, TextColor: colTextDim},
+			dec.VSpacer{Size: 8},
+			dec.Composite{
+				Layout: dec.HBox{},
+				Children: []dec.Widget{
+					dec.PushButton{Text: "Сохранить", OnClicked: func() {
+						a.settings.GameDir = strings.TrimSpace(leDir.Text())
+						a.settings.DownloadURL = strings.TrimSpace(leURL.Text())
+						a.settings.ServersURL = strings.TrimSpace(leServers.Text())
+						a.settings.NewsURL = strings.TrimSpace(leNews.Text())
+						if err := saveSettings(a.settings); err != nil {
+							walk.MsgBox(dlg, "Ошибка", "Не удалось сохранить настройки: "+err.Error(), walk.MsgBoxIconError)
+							return
+						}
+						dlg.Accept()
+					}},
+					dec.HSpacer{},
+					dec.PushButton{Text: "Отмена", OnClicked: func() { dlg.Cancel() }},
+				},
+			},
+		},
+	}).Run(a.mw)
+	if runErr != nil {
+		return
+	}
+	go a.refreshServers()
+}
+
+// ---------------------------------------------------------------- скачивание
+
+var errCancelled = errors.New("загрузка отменена")
+
+func humanGB(b float64) string {
+	return fmt.Sprintf("%.1f ГБ", b/1024/1024/1024)
+}
+
+func (a *App) startDownload() {
+	if !atomic.CompareAndSwapInt32(&a.busy, 0, 1) {
+		return
+	}
+	defer atomic.StoreInt32(&a.busy, 0)
+
+	url := a.effectiveDownloadURL()
+	version := a.effectiveVersion()
+	if url == "" {
+		walk.MsgBox(a.mw, "Нет ссылки", "Ссылка на архив клиента не задана.\nУкажите её в Настройках или в servers.json (поле downloadUrl).", walk.MsgBoxIconWarning)
+		return
+	}
+	dir := a.settings.GameDir
+	if dir == "" {
+		dir = `C:\Rust263`
+	}
+	r := walk.MsgBox(a.mw, "Скачать клиент",
+		fmt.Sprintf("Будет скачан архив клиента Rust 263 (~30 ГБ) и распакован в:\n%s\n\n"+
+			"Нужно около 60 ГБ свободного места (архив + распаковка, архив удалится сам).\n"+
+			"Требуется Steam и лицензия Rust.\n\nНачать?", dir),
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
+	if r != walk.DlgCmdYes {
+		return
+	}
+
+	a.cancelDL.Store(false)
+	a.setButtons(false)
+	go a.downloadWorker(url, dir, version)
+}
+
+func (a *App) downloadWorker(url, dir, version string) {
+	defer a.setButtons(true)
+	a.syncStatus("Подготовка...")
+
+	_ = os.MkdirAll(dir, 0o755)
+	zipPath := filepath.Join(filepath.Dir(dir), "Rust263_client.zip")
+	partPath := zipPath + ".part"
+
+	// --- фаза 1: скачивание с докачкой и возможностью отмены
+	if err := downloadFile(url, zipPath, partPath, a); err != nil {
+		if errors.Is(err, errCancelled) {
+			a.syncStatus("Загрузка отменена. Прогресс сохранён — продолжится при следующем скачивании.")
+			return
+		}
+		a.syncStatus("Ошибка скачивания: " + err.Error())
+		walk.MsgBox(a.mw, "Ошибка скачивания", err.Error(), walk.MsgBoxIconError)
+		return
+	}
+
+	// --- фаза 2: распаковка
+	a.mw.Synchronize(func() {
+		if a.cancelBtn != nil {
+			a.cancelBtn.SetVisible(false)
+		}
+	})
+	a.syncStatus("Распаковка (это долго, не закрывайте окно)...")
+	a.syncProgress(0)
+	if err := extractZip(zipPath, dir, a); err != nil {
+		a.syncStatus("Ошибка распаковки: " + err.Error())
+		walk.MsgBox(a.mw, "Ошибка распаковки", err.Error(), walk.MsgBoxIconError)
+		return
+	}
+
+	_ = os.Remove(zipPath)
+	_ = os.WriteFile(versionFilePath(dir), []byte(version), 0o644)
+	a.syncProgress(0)
+	a.syncStatus("Готово! Вкладка «СЕРВЕРА» → «ИГРАТЬ».")
+	msg := "Клиент установлен в\n" + dir
+	if version != "" {
+		msg += "\nВерсия: " + version
+	}
+	msg += "\n\nНапоминаем: для игры нужен запущенный Steam и лицензия Rust."
+	walk.MsgBox(a.mw, "Готово", msg, walk.MsgBoxIconInformation)
+	go a.refreshServers() // обновить версии и новости
+}
+
+func downloadFile(url, zipPath, partPath string, a *App) error {
+	var existing int64
+	if st, err := os.Stat(partPath); err == nil {
+		existing = st.Size()
+		a.syncStatus(fmt.Sprintf("Продолжаю скачивание с %s...", humanGB(float64(existing))))
+	}
+
+	client := &http.Client{Timeout: 0}
+	var resp *http.Response
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if a.cancelDL.Load() {
+			return errCancelled
+		}
+		req, rerr := http.NewRequest("GET", url, nil)
+		if rerr != nil {
+			return rerr
+		}
+		if existing > 0 {
+			req.Header.Set("Range", "bytes="+strconv.FormatInt(existing, 10)+"-")
+		}
+		resp, err = client.Do(req)
+		if err == nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+			break
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if err != nil {
+		return fmt.Errorf("нет связи с сервером: %v", err)
+	}
+	defer resp.Body.Close()
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if resp.StatusCode == http.StatusPartialContent && existing > 0 {
+		flags |= os.O_APPEND
+	} else {
+		existing = 0 // сервер не поддержал докачку — качаем заново
+	}
+	f, err := os.OpenFile(partPath, flags, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	total := existing + resp.ContentLength
+	buf := make([]byte, 8*1024*1024)
+	written := existing
+	lastUI := time.Now()
+	for {
+		if a.cancelDL.Load() {
+			return errCancelled // .part сохраняется — докачка продолжится позже
+		}
+		nr, rerr := resp.Body.Read(buf)
+		if nr > 0 {
+			if _, werr := f.Write(buf[:nr]); werr != nil {
+				return werr
+			}
+			written += int64(nr)
+			if total > 0 && time.Since(lastUI) > 500*time.Millisecond {
+				lastUI = time.Now()
+				pct := int(100 * written / total)
+				a.syncProgress(pct)
+				a.syncStatus(fmt.Sprintf("Скачивание: %s из %s (%d%%)", humanGB(float64(written)), humanGB(float64(total)), pct))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	a.syncStatus("Скачивание завершено: " + humanGB(float64(written)))
+	return os.Rename(partPath, zipPath)
+}
+
+func extractZip(zipPath, dest string, a *App) error {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("архив не читается: %v", err)
+	}
+	defer r.Close()
+
+	// определяем корневую папку архива (если весь контент лежит в одной папке)
+	counts := map[string]int{}
+	files := 0
+	for _, f := range r.File {
+		name := strings.ReplaceAll(f.Name, "\\", "/")
+		if strings.HasSuffix(name, "/") {
+			continue
+		}
+		files++
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) == 2 {
+			counts[parts[0]]++
+		}
+	}
+	root := ""
+	if len(counts) == 1 {
+		for k := range counts {
+			root = k + "/"
+		}
+	}
+
+	destClean := filepath.Clean(dest)
+	done := 0
+	lastUI := time.Now()
+	for _, f := range r.File {
+		name := strings.ReplaceAll(f.Name, "\\", "/")
+		if root != "" && strings.HasPrefix(name, root) {
+			name = strings.TrimPrefix(name, root)
+		}
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
+		}
+		target := filepath.Join(destClean, filepath.FromSlash(name))
+		if !strings.HasPrefix(target, destClean+string(os.PathSeparator)) {
+			return fmt.Errorf("опасный путь в архиве: %s", f.Name)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, err = io.CopyBuffer(out, rc, make([]byte, 8*1024*1024))
+		out.Close()
+		rc.Close()
+		if err != nil {
+			return err
+		}
+		done++
+		if files > 0 && time.Since(lastUI) > 500*time.Millisecond {
+			lastUI = time.Now()
+			pct := int(100 * done / files)
+			a.syncProgress(pct)
+			a.syncStatus(fmt.Sprintf("Распаковка: %d из %d файлов (%d%%)", done, files, pct))
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- потокобезопасный UI
+
+func (a *App) syncStatus(s string) {
+	a.mw.Synchronize(func() { a.status.SetText(s) })
+}
+
+// syncProgress обновляет процент и перерисовывает прогресс-бар
+// (колея и градиентная заливка рисуются в Paint, см. progressPaint).
+func (a *App) syncProgress(p int) {
+	atomic.StoreInt32(&a.lastPct, int32(p))
+	a.mw.Synchronize(func() {
+		if a.pb != nil {
+			a.pb.Invalidate()
+		}
+	})
+}
+
+func (a *App) setButtons(on bool) {
+	a.mw.Synchronize(func() {
+		for _, w := range []*walk.CustomWidget{a.playBtn, a.dlBtn} {
+			if w != nil {
+				w.SetEnabled(on)
+				w.Invalidate()
+			}
+		}
+		if a.cancelBtn != nil {
+			a.cancelBtn.SetVisible(!on)
+		}
+		if !on {
+			a.applyTabUI("dl") // во время скачивания показать вкладку ЗАГРУЗКИ
+		}
+	})
+}
+
+// ---------------------------------------------------------------- UI-конструкторы
+
+// paintFramed — Paint обычной кнопки: PNG-фрейм (чёрный скруглённый
+// прямоугольник с тонкой красно-оранжевой градиентной обводкой) растягивается
+// на всю кнопку, поверх — иконка слева и надпись. У неактивной кнопки текст
+// тусклее.
+func paintFramed(cwRef **walk.CustomWidget, icon *walk.Bitmap, text string, f *walk.Font, fg, fgOff walk.Color) walk.PaintFunc {
+	return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		txtCol := fg
+		if cwRef != nil && *cwRef != nil && !(*cwRef).Enabled() {
+			txtCol = fgOff
+		}
+		if frame := frames["btn"]; frame != nil {
+			if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
+				return err
+			}
+		}
+		h := bounds.Height
+		if icon != nil {
+			_ = canvas.DrawImagePixels(icon, walk.Point{X: bounds.X + 14, Y: bounds.Y + (h-14)/2})
+			return canvas.DrawTextPixels(text, f, txtCol, walk.Rectangle{
+				X: bounds.X + 42, Y: bounds.Y, Width: bounds.Width - 52, Height: h,
+			}, walk.TextLeft|walk.TextVCenter|walk.TextSingleLine)
+		}
+		return canvas.DrawTextPixels(text, f, txtCol, bounds, walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+	}
+}
+
+// framedBtn — чёрная скруглённая кнопка с градиентной обводкой.
+func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitmap, text string, f *walk.Font, fg, fgOff walk.Color, height, stretch int, visible bool, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
+	handler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton && onClick != nil {
+			onClick(x, y, b)
+		}
+	}
+	return dec.CustomWidget{
+		AssignTo:            assignTo,
+		Background:          dB(parent),
+		Visible:             visible,
+		MinSize:             dec.Size{Height: height},
+		StretchFactor:       stretch,
+		InvalidatesOnResize: true,
+		PaintMode:           dec.PaintBuffered,
+		PaintPixels:         paintFramed(assignTo, icon, text, f, fg, fgOff),
+		OnMouseDown:         handler,
+	}
+}
+
+// menuBtn — пункт левого меню (как в референсе): иконка + подпись; выбранный
+// пункт получает тёмно-оранжевую скруглённую подложку и оранжевый текст.
+// Для пунктов без состояния (Discord и т.п.) передаётся key="".
+func menuBtn(a *App, assignTo **walk.CustomWidget, key, text string, icon *walk.Bitmap, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
+	handler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton && onClick != nil {
+			onClick(x, y, b)
+		}
+	}
+	paint := func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		active := key != "" && a.activeTab == key
+		if active {
+			_ = canvas.FillRoundedRectanglePixels(brushMenuSel, walk.Rectangle{
+				X: bounds.X, Y: bounds.Y + 2, Width: bounds.Width, Height: bounds.Height - 4,
+			}, walk.Size{Width: 9, Height: 9})
+		}
+		txtCol := walk.RGB(0xC9, 0xC4, 0xBE)
+		if active {
+			txtCol = colAccentHi
+		}
+		if icon != nil {
+			_ = canvas.DrawImagePixels(icon, walk.Point{X: bounds.X + 12, Y: bounds.Y + (bounds.Height-16)/2})
+		}
+		return canvas.DrawTextPixels(text, wfMenu, txtCol, walk.Rectangle{
+			X: bounds.X + 40, Y: bounds.Y, Width: bounds.Width - 48, Height: bounds.Height,
+		}, walk.TextLeft|walk.TextVCenter|walk.TextSingleLine)
+	}
+	return dec.CustomWidget{
+		AssignTo:            assignTo,
+		Background:          dB(colSide),
+		MinSize:             dec.Size{Height: 32},
+		InvalidatesOnResize: true,
+		PaintMode:           dec.PaintBuffered,
+		PaintPixels:         paint,
+		OnMouseDown:         handler,
+	}
+}
+
+// playBarPaint — нижняя полоса ИГРАТЬ: градиентная заливка (как кнопка
+// «Играть» в референсе), по центру надпись.
+func playBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
+	return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		if frame := frames["play"]; frame != nil {
+			if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
+				return err
+			}
+		}
+		txtCol := colWhite
+		if cwRef != nil && *cwRef != nil && !(*cwRef).Enabled() {
+			txtCol = colTextDim
+		}
+		return canvas.DrawTextPixels("ИГРАТЬ", wfBig, txtCol, bounds, walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+	}
+}
+
+// playBarBtn — нижняя градиентная кнопка ИГРАТЬ.
+func playBarBtn(assignTo **walk.CustomWidget, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
+	handler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton && onClick != nil {
+			onClick(x, y, b)
+		}
+	}
+	return dec.CustomWidget{
+		AssignTo:            assignTo,
+		Background:          dB(colContent),
+		MinSize:             dec.Size{Height: 56},
+		InvalidatesOnResize: true,
+		PaintMode:           dec.PaintBuffered,
+		PaintPixels:         playBarPaint(assignTo),
+		OnMouseDown:         handler,
+	}
+}
+
+// chipW — оценка ширины чипа по тексту (TextSize в walk нет; одна и та же
+// оценка используется в Paint и в обработчике клика, поэтому клик по IP-чипу
+// работает точно).
+func chipW(s string) int {
+	w := 18
+	for _, r := range s {
+		switch {
+		case r == ' ':
+			w += 4
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
+			r == '.', r == ':', r == '-':
+			w += 6
+		case r >= 'А' && r <= 'я', r == 'Ё', r == 'ё', r == '…', r == '●':
+			w += 8
+		default:
+			w += 7
+		}
+	}
+	return w
+}
+
+// serverCard — карточка сервера как в референсе: сверху имя и пилюля игроков
+// (у выбранной пилюля оранжевая), ниже ряд чипов (статус / карта / пинг / IP).
+// Клик по карточке выбирает её, двойной — играет; клик по IP-чипу копирует адрес.
+func serverCard(a *App, i int) dec.CustomWidget {
+	c := &a.cards[i]
+	onMouse := func(x, y int, b walk.MouseButton) {
+		if b != walk.LeftButton || c.root == nil {
+			return
+		}
+		if y > c.root.Height()/2 { // нижний ряд — чипы
+			x0 := 18
+			for j, txt := range c.chips {
+				cw := chipW(txt)
+				if x >= x0 && x <= x0+cw && j == len(c.chips)-1 && strings.HasPrefix(txt, "IP ") {
+					a.copyIP(i)
+					return
+				}
+				x0 += cw + 8
+			}
+		}
+		a.cardClicked(i)
+	}
+	paint := func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		sel := i == a.selIdx
+		frame := frames["card"]
+		if sel {
+			frame = frames["card_sel"]
+		}
+		if frame != nil {
+			if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
+				return err
+			}
+		}
+		w, h := bounds.Width, bounds.Height
+		// строка 1: имя + пилюля игроков справа; выбранная карточка залита
+		// жёлтым (фрейм card_sel) — текст и пилюля становятся тёмными
+		nameCol, pillFill, pillTx := colWhite, brushPill, colText
+		if sel {
+			nameCol, pillFill, pillTx = colOnYellow, brushChip, colWhite
+		}
+		_ = canvas.DrawTextPixels(c.name, wfName, nameCol, walk.Rectangle{
+			X: bounds.X + 18, Y: bounds.Y + 4, Width: w - 140, Height: h/2 - 4,
+		}, walk.TextLeft|walk.TextVCenter|walk.TextSingleLine)
+		pill := walk.Rectangle{X: bounds.X + w - 100, Y: bounds.Y + 8, Width: 84, Height: 22}
+		_ = canvas.FillRoundedRectanglePixels(pillFill, pill, walk.Size{Width: 11, Height: 11})
+		_ = canvas.DrawTextPixels(c.players, wfPill, pillTx, pill,
+			walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+		// строка 2: чипы; последний с префиксом "IP " кликабелен
+		x0 := bounds.X + 18
+		for _, txt := range c.chips {
+			cw := chipW(txt)
+			if x0+cw > bounds.X+w-14 {
+				break
+			}
+			chip := walk.Rectangle{X: x0, Y: bounds.Y + h/2 + 3, Width: cw, Height: h/2 - 9}
+			_ = canvas.FillRoundedRectanglePixels(brushChip, chip, walk.Size{Width: 9, Height: 9})
+			txCol := colText
+			switch {
+			case strings.HasPrefix(txt, "IP "):
+				txCol = walk.RGB(0xE8, 0x7A, 0x3A)
+			case strings.HasPrefix(txt, "●"):
+				txCol = c.dotCol
+			case txt == "проверка…":
+				txCol = colTextDim
+			}
+			_ = canvas.DrawTextPixels(txt, wfChip, txCol, chip,
+				walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+			x0 += cw + 8
+		}
+		return nil
+	}
+	return dec.CustomWidget{
+		AssignTo:            &a.cards[i].root,
+		Background:          dB(colContent),
+		Visible:             false,
+		MinSize:             dec.Size{Height: 64},
+		InvalidatesOnResize: true,
+		PaintMode:           dec.PaintBuffered,
+		PaintPixels:         paint,
+		OnMouseDown:         onMouse,
+	}
+}
+
+// progressPaint — тёмная колея и градиентная заливка прогресса по проценту.
+func progressPaint(a *App) walk.PaintFunc {
+	return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		if tr := frames["track"]; tr != nil {
+			if err := canvas.DrawImageStretchedPixels(tr, bounds); err != nil {
+				return err
+			}
+		}
+		pct := int(atomic.LoadInt32(&a.lastPct))
+		if pct > 0 {
+			fw := bounds.Width * pct / 100
+			if fw < 26 {
+				fw = 26
+			}
+			if fw > bounds.Width {
+				fw = bounds.Width
+			}
+			if ff := frames["fill"]; ff != nil {
+				_ = canvas.DrawImageStretchedPixels(ff, walk.Rectangle{
+					X: bounds.X, Y: bounds.Y, Width: fw, Height: bounds.Height,
+				})
+			}
+		}
+		return nil
+	}
+}
+
+// ---------------------------------------------------------------- главный цикл
+
+func main() {
+	app := &App{settings: loadSettings(), state: map[int]a2s.ServerInfo{}}
+	icons := loadIcons()
+	loadFrames()
+	initPaint()
+
+	cards := make([]dec.Widget, 0, maxServers)
+	for i := 0; i < maxServers; i++ {
+		cards = append(cards, serverCard(app, i))
+	}
+
+	playHandler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton {
+			if srv, ok := app.serverAt(app.selIdx); ok {
+				app.play(srv)
+			}
+		}
+	}
+	dlHandler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton {
+			app.startDownload()
+		}
+	}
+	cancelHandler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton {
+			app.cancelDL.Store(true)
+			app.syncStatus("Отмена…")
+		}
+	}
+	launcherHandler := func(x, y int, b walk.MouseButton) {
+		if b == walk.LeftButton {
+			go app.updateLauncher()
+		}
+	}
+
+	mwErr := dec.MainWindow{
+		AssignTo:   &app.mw,
+		Title:      "Rust 263 Launcher",
+		Background: dB(colBg),
+		MinSize:    dec.Size{Width: 1000, Height: 660},
+		MaxSize:    dec.Size{Width: 1000, Height: 660}, // фикс: окно нельзя тянуть
+		Size:       dec.Size{Width: 1000, Height: 660},
+		Layout:     dec.VBox{MarginsZero: true, SpacingZero: true},
+		Children: []dec.Widget{
+			dec.Composite{
+				Layout: dec.HBox{MarginsZero: true, SpacingZero: true},
+				Children: []dec.Widget{
+					// ─── ЛЕВОЕ МЕНЮ (как в референсе: логотип, секции, пункты)
+					dec.Composite{
+						Background: dB(colSide),
+						MinSize:    dec.Size{Width: 208},
+						MaxSize:    dec.Size{Width: 208},
+						Layout:     dec.VBox{Margins: dec.Margins{Left: 12, Right: 12, Top: 14, Bottom: 12}, Spacing: 2},
+						Children: []dec.Widget{
+							dec.ImageView{AssignTo: &app.logoView, Mode: dec.ImageViewModeZoom, MinSize: dec.Size{Height: 40}},
+							dec.Label{AssignTo: &app.logoText, Text: "RUST 263", TextColor: colAccentHi, Font: fontTitle, Visible: false},
+							dec.Label{Text: "ПРИВАТНЫЙ ЛАУНЧЕР", TextColor: colTextDim, Font: fontSubtitle},
+							dec.VSpacer{Size: 10},
+							dec.Label{Text: "РАЗДЕЛЫ", TextColor: walk.RGB(0x78, 0x70, 0x68), Font: fontSection},
+							menuBtn(app, &app.tabSrv, "srv", "СЕРВЕРА", icons["server"], func(x, y int, b walk.MouseButton) { app.switchTab("srv") }),
+							menuBtn(app, &app.tabNews, "news", "НОВОСТИ", icons["news"], func(x, y int, b walk.MouseButton) { app.switchTab("news") }),
+							menuBtn(app, &app.tabDl, "dl", "ЗАГРУЗКИ", icons["download"], func(x, y int, b walk.MouseButton) { app.switchTab("dl") }),
+							dec.VSpacer{Size: 10},
+							dec.Label{Text: "ПРОЧЕЕ", TextColor: walk.RGB(0x78, 0x70, 0x68), Font: fontSection},
+							menuBtn(app, &app.discordBtn, "", "DISCORD", icons["discord"], func(x, y int, b walk.MouseButton) { app.openLink("discord") }),
+							menuBtn(app, &app.telegramBtn, "", "TELEGRAM", icons["telegram"], func(x, y int, b walk.MouseButton) { app.openLink("telegram") }),
+							menuBtn(app, &app.refreshBtn, "", "ОБНОВИТЬ", icons["refresh"], func(x, y int, b walk.MouseButton) { go app.refreshServers() }),
+							menuBtn(app, &app.settingsBtn, "", "НАСТРОЙКИ", icons["gear"], func(x, y int, b walk.MouseButton) { app.openSettings() }),
+							dec.VSpacer{StretchFactor: 1},
+							dec.Label{Text: "v " + buildDate, TextColor: colTextDim, Font: fontSubtitle},
+						},
+					},
+					// ─── КОНТЕНТ (правой панели нет — как просили)
+					dec.Composite{
+						StretchFactor: 1,
+						Background:    dB(colContent),
+						Layout:        dec.VBox{MarginsZero: true, SpacingZero: true},
+						Children: []dec.Widget{
+							// НОВОСТИ
+							dec.Composite{
+								AssignTo:   &app.pageNews,
+								Visible:    false,
+								Background: dB(colContent),
+								Layout:     dec.VBox{Margins: dec.Margins{Left: 20, Right: 20, Top: 16, Bottom: 14}, Spacing: 8},
+								Children: []dec.Widget{
+									dec.Label{Text: "Новости", TextColor: colText, Font: fontHeader},
+									dec.TextEdit{
+										AssignTo:      &app.newsEdit,
+										ReadOnly:      true,
+										VScroll:       true,
+										StretchFactor: 1,
+										Background:    dB(colInk),
+										TextColor:     colText,
+										Font:          fontUI,
+										Text:          "Загрузка новостей…",
+									},
+								},
+							},
+							// ЗАГРУЗКИ
+							dec.Composite{
+								AssignTo:   &app.pageDl,
+								Visible:    false,
+								Background: dB(colContent),
+								Layout:     dec.VBox{Margins: dec.Margins{Left: 20, Right: 20, Top: 16, Bottom: 14}, Spacing: 8},
+								Children: []dec.Widget{
+									dec.Label{Text: "Загрузки", TextColor: colText, Font: fontHeader},
+									dec.Label{AssignTo: &app.verLocal, Text: "Установленная версия: …", TextColor: colTextDim, Font: fontUI},
+									dec.Label{AssignTo: &app.verRemote, Text: "Актуальная версия: …", TextColor: colTextDim, Font: fontUI},
+									dec.Label{AssignTo: &app.lblUpdate, Visible: false, TextColor: colBad, Font: fontUIBold},
+									dec.Label{AssignTo: &app.lblLauncherUpd, Visible: false, TextColor: colWarn, Font: fontUIBold},
+									dec.VSpacer{Size: 4},
+									framedBtn(&app.dlBtn, colContent, nil, "СКАЧАТЬ КЛИЕНТ", wfBigDL, colWhite, colTextDim, 44, 0, true, dlHandler),
+									framedBtn(&app.cancelBtn, colContent, nil, "ОТМЕНА", wfBold, colBad, colBad, 36, 0, false, cancelHandler),
+									framedBtn(&app.launcherBtn, colContent, nil, "ОБНОВИТЬ ЛАУНЧЕР", wfBold, colWarn, colTextDim, 36, 0, false, launcherHandler),
+									dec.VSpacer{Size: 4},
+									dec.CustomWidget{
+										AssignTo:            &app.pb,
+										Background:          dB(colContent),
+										MinSize:             dec.Size{Height: 16},
+										InvalidatesOnResize: true,
+										PaintMode:           dec.PaintBuffered,
+										PaintPixels:         progressPaint(app),
+									},
+									dec.VSpacer{StretchFactor: 1},
+									dec.Label{
+										Text:      "Архив ~30 ГБ, распаковка в папку игры. Отмена не теряет прогресс.",
+										TextColor: colTextDim,
+										Font:      fontSubtitle,
+									},
+								},
+							},
+							// СЕРВЕРА: шапка с поиском, прокручиваемый список карточек, нижняя ИГРАТЬ
+							dec.Composite{
+								AssignTo:   &app.pageSrv,
+								Visible:    false,
+								Background: dB(colContent),
+								Layout:     dec.VBox{Margins: dec.Margins{Left: 20, Right: 20, Top: 16, Bottom: 12}, Spacing: 8},
+								Children: []dec.Widget{
+									dec.Composite{
+										Layout: dec.HBox{MarginsZero: true, Spacing: 8},
+										Children: []dec.Widget{
+											dec.Label{Text: "Игровые сервера", TextColor: colText, Font: fontHeader},
+											dec.Label{Text: "двойной клик — подключиться", TextColor: colTextDim, Font: fontSubtitle},
+											dec.HSpacer{},
+											dec.Label{AssignTo: &app.playersLbl, Text: "в сети: —", TextColor: colTextDim, Font: fontUI},
+											dec.LineEdit{
+												AssignTo:      &app.searchEdit,
+												CueBanner:     "Поиск серверов…",
+												Background:    dB(colInk),
+												TextColor:     colText,
+												Font:          fontUI,
+												MinSize:       dec.Size{Width: 200, Height: 26},
+												MaxSize:       dec.Size{Width: 240, Height: 26},
+												OnTextChanged: func() { app.setFilter(app.searchEdit.Text()) },
+											},
+										},
+									},
+									dec.ScrollView{
+										StretchFactor: 1,
+										Background:    dB(colContent),
+										Layout:        dec.VBox{MarginsZero: true, Spacing: 8},
+										Children:      cards,
+									},
+									playBarBtn(&app.playBtn, playHandler),
+									dec.Label{
+										Text:      "Для игры нужен запущенный Steam и лицензия Rust. Без Steam клиент не запустится.",
+										TextColor: colBad,
+										Font:      fontSubtitle,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			// ─── строка статуса (внизу окна, общая для всех вкладок)
+			dec.Composite{
+				Layout: dec.HBox{Margins: dec.Margins{Left: 20, Right: 20, Top: 4, Bottom: 6}, SpacingZero: true},
+				Children: []dec.Widget{
+					dec.Label{AssignTo: &app.status, Text: "Готово.", TextColor: colTextDim, Font: fontUI},
+				},
+			},
+		},
+	}.Create()
+	if mwErr != nil {
+		walk.MsgBox(nil, "Ошибка", mwErr.Error(), walk.MsgBoxIconError)
+		return
+	}
+
+	// логотип: картинка из exe; если декодировать не удалось — текстовый вариант
+	if bmp := loadLogo(); bmp != nil {
+		_ = app.logoView.SetImage(bmp)
+		app.logoView.SetVisible(true)
+	} else if app.logoText != nil {
+		app.logoText.SetVisible(true)
+	}
+
+	// курсор-рука на кликабельных элементах
+	hand := walk.CursorHand()
+	for _, w := range []*walk.CustomWidget{
+		app.playBtn, app.dlBtn, app.cancelBtn, app.launcherBtn,
+		app.tabNews, app.tabDl, app.tabSrv,
+		app.discordBtn, app.telegramBtn, app.settingsBtn, app.refreshBtn,
+	} {
+		if w != nil {
+			w.SetCursor(hand)
+		}
+	}
+	for i := range app.cards {
+		if app.cards[i].root != nil {
+			app.cards[i].root.SetCursor(hand)
+		}
+	}
+
+	// стартовая вкладка: нет клиента — сразу ЗАГРУЗКИ, иначе СЕРВЕРА
+	if _, err := os.Stat(filepath.Join(app.settings.GameDir, "RustClient.exe")); err != nil {
+		app.applyTabUI("dl")
+		app.status.SetText("Клиент не найден — открой вкладку ЗАГРУЗКИ.")
+	} else {
+		app.applyTabUI("srv")
+	}
+
+	go app.refreshServers()
+	go func() {
+		t := time.NewTicker(60 * time.Second)
+		for range t.C {
+			if atomic.LoadInt32(&app.busy) == 0 {
+				app.refreshServers()
+			}
+		}
+	}()
+
+	app.mw.Run()
+}
