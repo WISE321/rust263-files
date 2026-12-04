@@ -170,6 +170,7 @@ func QueryA2S(host string, port int, timeout time.Duration) (*ServerInfo, error)
 type Config struct {
 	Servers         []Server `json:"servers"`
 	DownloadURL     string   `json:"downloadUrl"`
+	DownloadMirrors []string `json:"downloadMirrors"` // запасные ссылки на архив клиента (пробуются по очереди, если основной недоступен)
 	Notice          string   `json:"notice"`
 	ClientVersion   string   `json:"clientVersion"`
 	Discord         string   `json:"discord"`         // ссылка на Discord (пусто = кнопка-заглушка)
@@ -283,7 +284,7 @@ func ParseNews(data []byte) ([]NewsItem, error) {
 		return wrapped.News, nil
 	}
 	var arr []NewsItem
-	if err := json.Unmarshal(data, &arr); err == nil && arr != nil {
+	if err := json.Unmarshal(data, &arr); err == nil && len(arr) > 0 {
 		return arr, nil
 	}
 	return nil, errors.New("не удалось разобрать news.json")
@@ -291,7 +292,7 @@ func ParseNews(data []byte) ([]NewsItem, error) {
 
 // FetchNews скачивает новости по URL. ok=false — файла нет/недоступен (лаунчер
 // покажет последнее скачанное или запасной текст).
-func FetchNews(url string) ([]NewsItem, bool) {
+func FetchNews(url string) ( []NewsItem, bool) {
 	if url == "" {
 		return nil, false
 	}
