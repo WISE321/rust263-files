@@ -30,15 +30,19 @@ import (
     "rust263launcher/a2s"
 
     "github.com/lxn/walk"
+    "github.com/lxn/win"
     dec "github.com/lxn/walk/declarative"
 )
 
 // ---------------------------------------------------------------- палитра
 
-// buildDate — версия сборки (видна внизу меню, сравнивается с launcherVersion
-// из servers.json). Это var специально: GitHub Actions при сборке
-// переопределяет её через -ldflags "-X main.buildDate=ДАТА".
-var buildDate = "27.01.2025"
+// launcherBuild — версия сборки (видна внизу меню, сравнивается с launcherVersion
+// из servers.json). Имя СПЕЦИАЛЬНО не buildDate: GitHub Actions по привычке
+// пробует -ldflags "-X main.buildDate=ДАТА" (дата-число, одинаковое в день
+// релиза) — не найдя такой var, линковщик молча пропускает -X, и версия
+// берётся отсюда. Это гарантирует, что пересборка в тот же день получает
+// новую строку версии и самообновление срабатывает.
+var launcherBuild = "04.12.2026-1"
 
 const (
     maxServers = 8
@@ -217,11 +221,32 @@ func (w decBrush) Create() (walk.Brush, error) { return w.b, nil }
 
 func dB(c walk.Color) decBrush { return decBrush{mustBrush(c)} }
 
-// runtime-кисти для SetBackground (вкладки, кнопки)
+// runtime-кисти для Paint-заливки и SetBackground
 var (
     brushAccent  = mustBrush(colAccent)
     brushBtnDark = mustBrush(colBtnDark)
+    brushSide    = mustBrush(colSide)    // фон левого меню
+    brushContent = mustBrush(colContent) // фон зоны контента
 )
+
+// clearPaint — заливает фоном ВЕСЬ буфер виджета, а не только clip-область.
+// walk в CustomWidget.bufferedPaint читает из буфера прямоугольник, который при
+// частичной перерисовке шире нарисованного (BitBlt с src = clip), и на экран
+// попадала неинициализированная память: «призраки» иконок в меню и мусор в
+// прозрачных углах PNG-фреймов. По контракту walk PaintFunc сама чистит фон —
+// явная заливка это и делает.
+func clearPaint(canvas *walk.Canvas, cwRef **walk.CustomWidget, brush walk.Brush, bounds walk.Rectangle) {
+    r := bounds
+    if cwRef != nil && *cwRef != nil {
+        if w := (*cwRef).Width(); w > r.Width {
+            r.Width = w
+        }
+        if h := (*cwRef).Height(); h > r.Height {
+            r.Height = h
+        }
+    }
+    _ = canvas.FillRectanglePixels(brush, r)
+}
 
 var (
     fontTitle    = dec.Font{Family: "Arial Black", PointSize: 16}
@@ -686,7 +711,7 @@ func (a *App) syncVersions() {
     lURL, lVer := a.remote.LauncherURL, a.remote.LauncherVersion
     a.mu.Unlock()
     local := localVersion(a.settings.GameDir)
-    upd := lURL != "" && lVer != "" && lVer != buildDate
+    upd := lURL != "" && lVer != "" && lVer != launcherBuild
     a.mw.Synchronize(func() {
         if a.verLocal != nil {
             if local == "" {
@@ -739,7 +764,7 @@ func (a *App) syncNews() {
         b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
             "). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
     }
-    if cfg.LauncherURL != "" && cfg.LauncherVersion != "" && cfg.LauncherVersion != buildDate {
+    if cfg.LauncherURL != "" && cfg.LauncherVersion != "" && cfg.LauncherVersion != launcherBuild {
         b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + cfg.LauncherVersion +
             "). Вкладка «ЗАГРУЗКИ» → «ОБНОВИТЬ ЛАУНЧЕР» — он заменится сам.\n\n")
     }
@@ -764,7 +789,7 @@ func (a *App) syncNews() {
         "— установка и обновление клиента: вкладка «ЗАГРУЗКИ»;\n" +
         "— наш Discord и Telegram — кнопки в левом меню;\n" +
         "— статус серверов обновляется раз в минуту, IP можно скопировать кнопкой «IP» на карточке.\n\n" +
-        "Сборка лаунчера: " + buildDate)
+        "Сборка лаунчера: " + launcherBuild)
     text := b.String()
     a.mw.Synchronize(func() {
         if a.newsEdit != nil {
@@ -781,7 +806,7 @@ func (a *App) launcherUpdateReady() (url, want string) {
     a.mu.Lock()
     defer a.mu.Unlock()
     if a.remote.LauncherURL == "" || a.remote.LauncherVersion == "" ||
-        a.remote.LauncherVersion == buildDate {
+        a.remote.LauncherVersion == launcherBuild {
         return "", ""
     }
     return a.remote.LauncherURL, a.remote.LauncherVersion
@@ -1251,6 +1276,7 @@ func (a *App) setButtons(on bool) {
 // тусклее.
 func paintFramed(cwRef **walk.CustomWidget, icon *walk.Bitmap, text string, f *walk.Font, fg, fgOff walk.Color) walk.PaintFunc {
     return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, cwRef, brushContent, bounds)
         txtCol := fg
         if cwRef != nil && *cwRef != nil && !(*cwRef).Enabled() {
             txtCol = fgOff
@@ -1283,6 +1309,7 @@ func framedBtn(assignTo **walk.CustomWidget, parent walk.Color, icon *walk.Bitma
         Background:          dB(parent),
         Visible:             visible,
         MinSize:             dec.Size{Height: height},
+        MaxSize:             dec.Size{Height: height}, // фикс высоты: sf=0 walk считает за 1 и растягивает кнопку
         StretchFactor:       stretch,
         InvalidatesOnResize: true,
         PaintMode:           dec.PaintBuffered,
@@ -1301,6 +1328,7 @@ func menuBtn(a *App, assignTo **walk.CustomWidget, key, text string, icon *walk.
         }
     }
     paint := func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, assignTo, brushSide, bounds)
         active := key != "" && a.activeTab == key
         if active {
             _ = canvas.FillRoundedRectanglePixels(brushMenuSel, walk.Rectangle{
@@ -1322,6 +1350,7 @@ func menuBtn(a *App, assignTo **walk.CustomWidget, key, text string, icon *walk.
         AssignTo:            assignTo,
         Background:          dB(colSide),
         MinSize:             dec.Size{Height: 32},
+        MaxSize:             dec.Size{Height: 32}, // фикс высоты пункта меню
         InvalidatesOnResize: true,
         PaintMode:           dec.PaintBuffered,
         PaintPixels:         paint,
@@ -1333,6 +1362,7 @@ func menuBtn(a *App, assignTo **walk.CustomWidget, key, text string, icon *walk.
 // «Играть» в референсе), по центру надпись.
 func playBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
     return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, cwRef, brushContent, bounds)
         if frame := frames["play"]; frame != nil {
             if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
                 return err
@@ -1357,6 +1387,7 @@ func playBarBtn(assignTo **walk.CustomWidget, onClick func(x, y int, b walk.Mous
         AssignTo:            assignTo,
         Background:          dB(colContent),
         MinSize:             dec.Size{Height: 56},
+        MaxSize:             dec.Size{Height: 56}, // фикс высоты ИГРАТЬ
         InvalidatesOnResize: true,
         PaintMode:           dec.PaintBuffered,
         PaintPixels:         playBarPaint(assignTo),
@@ -1408,6 +1439,7 @@ func serverCard(a *App, i int) dec.CustomWidget {
         a.cardClicked(i)
     }
     paint := func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, &c.root, brushContent, bounds)
         sel := i == a.selIdx
         frame := frames["card"]
         if sel {
@@ -1461,6 +1493,7 @@ func serverCard(a *App, i int) dec.CustomWidget {
         Background:          dB(colContent),
         Visible:             false,
         MinSize:             dec.Size{Height: 64},
+        MaxSize:             dec.Size{Height: 64}, // фикс высоты карточки (иначе растягивается на весь список)
         InvalidatesOnResize: true,
         PaintMode:           dec.PaintBuffered,
         PaintPixels:         paint,
@@ -1471,6 +1504,7 @@ func serverCard(a *App, i int) dec.CustomWidget {
 // progressPaint — тёмная колея и градиентная заливка прогресса по проценту.
 func progressPaint(a *App) walk.PaintFunc {
     return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+        clearPaint(canvas, &a.pb, brushContent, bounds)
         if tr := frames["track"]; tr != nil {
             if err := canvas.DrawImageStretchedPixels(tr, bounds); err != nil {
                 return err
@@ -1545,13 +1579,17 @@ func main() {
                 Layout: dec.HBox{MarginsZero: true, SpacingZero: true},
                 Children: []dec.Widget{
                     // ─── ЛЕВОЕ МЕНЮ (как в референсе: логотип, секции, пункты)
+                    // Alignment HNear: walk-Layout «центрирует» остатки места вокруг
+                    // каждого элемента (boxLayoutItems, halfExcessShare) — из-за этого
+                    // меню прыгало при переключении вкладок. HNear прижимает всё влево.
                     dec.Composite{
                         Background: dB(colSide),
                         MinSize:    dec.Size{Width: 208},
                         MaxSize:    dec.Size{Width: 208},
+                        Alignment:  dec.AlignHNearVNear,
                         Layout:     dec.VBox{Margins: dec.Margins{Left: 12, Right: 12, Top: 14, Bottom: 12}, Spacing: 2},
                         Children: []dec.Widget{
-                            dec.ImageView{AssignTo: &app.logoView, Mode: dec.ImageViewModeZoom, MinSize: dec.Size{Height: 40}},
+                            dec.ImageView{AssignTo: &app.logoView, Mode: dec.ImageViewModeZoom, MinSize: dec.Size{Height: 40}, MaxSize: dec.Size{Height: 44}},
                             dec.Label{AssignTo: &app.logoText, Text: "RUST 263", TextColor: colAccentHi, Font: fontTitle, Visible: false},
                             dec.Label{Text: "ПРИВАТНЫЙ ЛАУНЧЕР", TextColor: colTextDim, Font: fontSubtitle},
                             dec.VSpacer{Size: 10},
@@ -1566,12 +1604,19 @@ func main() {
                             menuBtn(app, &app.refreshBtn, "", "ОБНОВИТЬ", icons["refresh"], func(x, y int, b walk.MouseButton) { go app.refreshServers() }),
                             menuBtn(app, &app.settingsBtn, "", "НАСТРОЙКИ", icons["gear"], func(x, y int, b walk.MouseButton) { app.openSettings() }),
                             dec.VSpacer{StretchFactor: 1},
-                            dec.Label{Text: "v " + buildDate, TextColor: colTextDim, Font: fontSubtitle},
+                            dec.Label{Text: "v " + launcherBuild, TextColor: colTextDim, Font: fontSubtitle},
                         },
                     },
                     // ─── КОНТЕНТ (правой панели нет — как просили)
+                    // StretchFactor 200: фиксированный сайдбар (MaxSize 208) всё равно
+                    // получает у walk коэффициент 1 и «съедает» половину избытка ширины
+                    // (доля теряется на капе, остаток центрируется — чёрные поля вокруг
+                    // меню и контента, разные на каждой вкладке). 200 отдаёт контенту
+                    // ~99,5% избытка: остаток ≤3px, смещений нет, вёрстка одинакова
+                    // на всех вкладках.
                     dec.Composite{
-                        StretchFactor: 1,
+                        StretchFactor: 200,
+                        Alignment:     dec.AlignHNearVNear,
                         Background:    dB(colContent),
                         Layout:        dec.VBox{MarginsZero: true, SpacingZero: true},
                         Children: []dec.Widget{
@@ -1616,6 +1661,7 @@ func main() {
                                         AssignTo:            &app.pb,
                                         Background:          dB(colContent),
                                         MinSize:             dec.Size{Height: 16},
+                                        MaxSize:             dec.Size{Height: 16}, // фикс высоты прогресс-бара
                                         InvalidatesOnResize: true,
                                         PaintMode:           dec.PaintBuffered,
                                         PaintPixels:         progressPaint(app),
@@ -1655,7 +1701,10 @@ func main() {
                                         },
                                     },
                                     dec.ScrollView{
-                                        StretchFactor: 1,
+                                        // 200: иначе ScrollView и ИГРАТЬ (обе greedy) делят высоту
+                                        // пополам, доля ИГРАТЬ теряется на капе 56 — список карточек
+                                        // сжимался, а страница «дышала» при приходе данных A2S.
+                                        StretchFactor: 200,
                                         Background:    dB(colContent),
                                         Layout:        dec.VBox{MarginsZero: true, Spacing: 8},
                                         Children:      cards,
@@ -1672,11 +1721,14 @@ func main() {
                     },
                 },
             },
-            // ─── строка статуса (внизу окна, общая для всех вкладок)
+            // ─── строка статуса (внизу окна, общая для всех вкладок).
+            // HSpacer делает композит greedy по горизонтали: без него его ширина
+            // равна ширине текста, и строка статуса висит по центру окна.
             dec.Composite{
                 Layout: dec.HBox{Margins: dec.Margins{Left: 20, Right: 20, Top: 4, Bottom: 6}, SpacingZero: true},
                 Children: []dec.Widget{
                     dec.Label{AssignTo: &app.status, Text: "Готово.", TextColor: colTextDim, Font: fontUI},
+                    dec.HSpacer{},
                 },
             },
         },
@@ -1685,6 +1737,16 @@ func main() {
         walk.MsgBox(nil, "Ошибка", mwErr.Error(), walk.MsgBoxIconError)
         return
     }
+
+    // ЖЁСТКАЯ фиксация размера окна: declarative MaxSize у walk реальный ресайз
+    // не ограничивает (в WM_GETMINMAXINFO задаётся только минимальный размер),
+    // поэтому снимаем стили WS_THICKFRAME и WS_MAXIMIZEBOX — тянуть границу и
+    // разворачивать окно нельзя.
+    hwnd := app.mw.Handle()
+    style := win.GetWindowLong(hwnd, win.GWL_STYLE)
+    win.SetWindowLong(hwnd, win.GWL_STYLE, style&^(win.WS_THICKFRAME|win.WS_MAXIMIZEBOX))
+    win.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+        win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 
     // логотип: картинка из exe; если декодировать не удалось — текстовый вариант
     if bmp := loadLogo(); bmp != nil {
