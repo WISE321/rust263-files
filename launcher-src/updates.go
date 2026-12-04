@@ -242,7 +242,11 @@ func (a *App) syncVersions() {
 		}
 		if a.lblLauncherUpd != nil {
 			if upd {
-				a.lblLauncherUpd.SetText("Доступна новая версия ЛАУНЧЕРА (" + lVer + ") — жми «ОБНОВИТЬ ЛАУНЧЕР», лаунчер обновится сам.")
+				verLabel := lVer
+				if lVer == launcherBuild {
+					verLabel = "пересобранная сборка " + lVer // метка-дата та же, exe новый
+				}
+				a.lblLauncherUpd.SetText("Доступна новая версия ЛАУНЧЕРА (" + verLabel + ") — жми «ОБНОВИТЬ ЛАУНЧЕР», лаунчер обновится сам.")
 				a.lblLauncherUpd.SetVisible(true)
 			} else {
 				a.lblLauncherUpd.SetVisible(false)
@@ -258,8 +262,12 @@ func (a *App) syncVersions() {
 		}
 		// самообновление: один раз за сессию сразу предлагаем обновиться
 		if upd && atomic.CompareAndSwapInt32(&a.updateAsked, 0, 1) {
+			verLabel := lVer
+			if lVer == launcherBuild {
+				verLabel = "пересобранная сборка " + lVer
+			}
 			if walk.MsgBox(a.mw, "Обновление лаунчера",
-				"Доступна новая версия лаунчера ("+lVer+").\nОбновить сейчас? Лаунчер сам скачает её и перезапустится.",
+				"Доступна новая версия лаунчера ("+verLabel+").\nОбновить сейчас? Лаунчер сам скачает её и перезапустится.",
 				walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
 				go a.updateLauncher()
 			}
@@ -280,7 +288,11 @@ func (a *App) syncNews() {
 			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
 	}
 	if lURL, lVer := a.launcherUpdateAvailable(); lURL != "" {
-		b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + lVer +
+		verLabel := lVer
+		if lVer == launcherBuild {
+			verLabel = "пересобранная сборка " + lVer
+		}
+		b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + verLabel +
 			"). Вкладка «ЗАГРУЗКИ» → «ОБНОВИТЬ ЛАУНЧЕР» — он заменится сам.\n\n")
 	}
 	if len(items) > 0 {
@@ -315,20 +327,72 @@ func (a *App) syncNews() {
 
 // ---------------------------------------------------------------- обновление лаунчера
 
-// launcherUpdateAvailable — есть ли обновление самого лаунчера: в servers.json
-// заданы launcherUrl + launcherVersion, версия отличается от этой сборки и от
-// той, которую мы уже успешно ставили (см. launcherSeenPath).
+// launcherUpdateAvailable — есть ли обновление самого лаунчера. Два случая:
+//  1. метка версии в servers.json отличается от вшитой в exe — обычное
+//     обновление (с защитой от повтора: отмеченная launcher_version.txt не
+//     предлагается снова);
+//  2. метка совпадает с нашей, но exe на сервере ПЕРЕСОБРАН. Метка версии —
+//     дата, поэтому хоть 100 обновлений за день носят одну метку: пересборку
+//     ловим по размеру файла на сервере (HEAD) — отличается от размера нашего
+//     exe = на сервере другая сборка. Именно так игрок получает обновление
+//     сразу, и метка-дата больше никогда не «молча проглатывает» релиз
+//     (причина бага «обнова не приходит»).
 func (a *App) launcherUpdateAvailable() (url, want string) {
 	a.mu.Lock()
 	url, want = a.remote.LauncherURL, a.remote.LauncherVersion
 	a.mu.Unlock()
-	if url == "" || want == "" || want == launcherBuild {
+	if url == "" || want == "" {
 		return "", ""
 	}
-	if seen := readLauncherSeen(); seen != "" && seen == want {
-		return "", ""
+	if want != launcherBuild {
+		if seen := readLauncherSeen(); seen == want {
+			return "", "" // эту версию уже успешно ставили
+		}
+		return url, want
 	}
-	return url, want
+	if remoteExeChanged(url) {
+		return url, want
+	}
+	return "", ""
+}
+
+// remoteExeChanged — размер exe по ссылке отличается от размера своего файла
+// (HEAD: прямая ссылка + зеркало jsDelivr). Ошибка сети/неизвестный размер —
+// false: молчим, не пугаем игрока ложным «есть обновление».
+func remoteExeChanged(url string) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(exe)
+	if err != nil || fi.Size() <= 0 {
+		return false
+	}
+	candidates := []string{url}
+	if m := a2s.MirrorURL(url); m != "" {
+		candidates = append(candidates, m)
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	for _, u := range candidates {
+		// raw кэшируется в CDN до ~5 минут — бастер выводит из кэша свежий файл
+		if strings.Contains(u, "raw.githubusercontent.com") && !strings.Contains(u, "?") {
+			u += fmt.Sprintf("?nocache=%d", time.Now().Unix())
+		}
+		req, rerr := http.NewRequest("HEAD", u, nil)
+		if rerr != nil {
+			continue
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			continue
+		}
+		n := resp.ContentLength
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && n > 0 {
+			return n != fi.Size()
+		}
+	}
+	return false
 }
 
 // downloadToFile — GET в файл с колбэком прогресса (для самообновления).
@@ -444,15 +508,19 @@ func (a *App) updateLauncher() {
 			walk.MsgBoxIconWarning)
 		return
 	}
+	label := want
+	if want == launcherBuild {
+		label = "пересобранная сборка " + want // метка-дата та же, но exe новый
+	}
 	old := filepath.Join(dir, "Rust263Launcher_old.exe")
 	_ = os.Remove(old)
-	if rerr := os.Rename(exe, old); rerr != nil {
+	if rerr := renameWithRetry(exe, old); rerr != nil {
 		// текущий файл не переименовался (права/антивирус) — кладём новый
 		// рядом под именем _new.exe и запускаем: при старте он сам подменит
 		// старый файл (cleanupAfterUpdate), двух лаунчеров не останется.
 		final := filepath.Join(dir, "Rust263Launcher_new.exe")
 		_ = os.Remove(final)
-		if err2 := os.Rename(tmp, final); err2 == nil {
+		if err2 := renameWithRetry(tmp, final); err2 == nil {
 			writeLauncherSeen(want)
 			cmd := exec.Command(final)
 			cmd.Dir = dir
@@ -460,14 +528,14 @@ func (a *App) updateLauncher() {
 				os.Exit(0) // новый экземпляр уже стартовал — этот закрывается
 			}
 			walk.MsgBox(a.mw, "Обновление скачано",
-				"Новая версия ("+want+") скачана:\n"+final+"\n\nЗапусти её — она сама подменит старый лаунчер.",
+				"Новая версия ("+label+") скачана:\n"+final+"\n\nЗапусти её — она сама подменит старый лаунчер.",
 				walk.MsgBoxIconInformation)
 			return
 		}
 		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось записать новый exe: "+rerr.Error(), walk.MsgBoxIconError)
 		return
 	}
-	if rerr := os.Rename(tmp, exe); rerr != nil {
+	if rerr := renameWithRetry(tmp, exe); rerr != nil {
 		_ = os.Rename(old, exe) // откат: возвращаем рабочий файл на место
 		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось подменить exe: "+rerr.Error(), walk.MsgBoxIconError)
 		return
@@ -478,7 +546,7 @@ func (a *App) updateLauncher() {
 	cmd.Dir = dir
 	if serr := cmd.Start(); serr != nil {
 		walk.MsgBox(a.mw, "Обновление готово",
-			"Новая версия ("+want+") скачана:\n"+exe+"\n\nЗапусти её вручную.", walk.MsgBoxIconInformation)
+			"Новая версия ("+label+") скачана:\n"+exe+"\n\nЗапусти её вручную.", walk.MsgBoxIconInformation)
 		return
 	}
 	os.Exit(0) // новый экземпляр уже стартовал — этот закрывается
