@@ -347,6 +347,26 @@ func appDir() string {
 func settingsPath() string     { return filepath.Join(appDir(), "settings.json") }
 func serversCachePath() string { return filepath.Join(appDir(), "servers_cache.json") }
 
+// launcherSeenPath — отметка «эту версию лаунчера мы уже ставили». Страховка
+// от бесконечного цикла обновлений: если чья-то сборка вышла без вшитой
+// версии, после обновления она опять увидит «чужую» версию в servers.json и
+// снова предложит обновиться. Отметка это пресекает: предложение появляется
+// только на ту версию, которой ещё не было.
+func launcherSeenPath() string { return filepath.Join(appDir(), "launcher_version.txt") }
+
+func readLauncherSeen() string {
+    data, err := os.ReadFile(launcherSeenPath())
+    if err != nil {
+        return ""
+    }
+    return strings.TrimSpace(string(data))
+}
+
+func writeLauncherSeen(ver string) {
+    _ = os.MkdirAll(appDir(), 0o755)
+    _ = os.WriteFile(launcherSeenPath(), []byte(ver), 0o644)
+}
+
 // versionFilePath — метка версии клиента, лаунчер записывает её после
 // успешной распаковки и сверяет с clientVersion из servers.json.
 func versionFilePath(dir string) string { return filepath.Join(dir, "client_version.txt") }
@@ -382,7 +402,24 @@ func saveSettings(s Settings) error {
 }
 
 func loadConfig(a *App) a2s.Config {
-    if cfg, ok := a2s.FetchConfig(a.settings.ServersURL); ok {
+    // Ссылки из settings.json больше не читаются (URL зашиты в лаунчер),
+    // поэтому настройка здесь всегда пуста — обязательно подставляем вшитый
+    // GitHub, иначе servers.json вообще не скачивается и апдейты не приходят.
+    url := a.settings.ServersURL
+    if url == "" {
+        url = defaultServersURL
+    }
+    cfg, ok := a2s.FetchConfig(url)
+    if !ok {
+        // raw.githubusercontent.com у части провайдеров недоступен целиком:
+        // пробуем зеркало jsDelivr, чтобы апдейт и список серверов дошли всегда
+        if m := a2s.MirrorURL(url); m != "" {
+            if cfg2, ok2 := a2s.FetchConfig(m); ok2 {
+                cfg, ok = cfg2, true
+            }
+        }
+    }
+    if ok {
         _ = os.WriteFile(serversCachePath(), mustJSON(cfg), 0o644)
         return cfg
     }
@@ -723,10 +760,10 @@ func (a *App) refreshServers() {
 func (a *App) syncVersions() {
     a.mu.Lock()
     remote := a.remote.ClientVersion
-    lURL, lVer := a.remote.LauncherURL, a.remote.LauncherVersion
     a.mu.Unlock()
+    lURL, lVer := a.launcherUpdateAvailable()
     local := localVersion(a.settings.GameDir)
-    upd := lURL != "" && lVer != "" && lVer != launcherBuild
+    upd := lURL != "" && lVer != ""
     a.mw.Synchronize(func() {
         if a.verLocal != nil {
             if local == "" {
@@ -784,8 +821,8 @@ func (a *App) syncNews() {
         b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
             "). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
     }
-    if cfg.LauncherURL != "" && cfg.LauncherVersion != "" && cfg.LauncherVersion != launcherBuild {
-        b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + cfg.LauncherVersion +
+    if lURL, lVer := a.launcherUpdateAvailable(); lURL != "" {
+        b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + lVer +
             "). Вкладка «ЗАГРУЗКИ» → «ОБНОВИТЬ ЛАУНЧЕР» — он заменится сам.\n\n")
     }
     if len(items) > 0 {
@@ -820,16 +857,20 @@ func (a *App) syncNews() {
 
 // ---------------------------------------------------------------- обновление лаунчера
 
-// launcherUpdateReady — есть ли обновление самого лаунчера: в servers.json
-// заданы launcherUrl + launcherVersion, и версия не совпадает с этой сборкой.
-func (a *App) launcherUpdateReady() (url, want string) {
+// launcherUpdateAvailable — есть ли обновление самого лаунчера: в servers.json
+// заданы launcherUrl + launcherVersion, версия отличается от этой сборки и от
+// той, которую мы уже успешно ставили (см. launcherSeenPath).
+func (a *App) launcherUpdateAvailable() (url, want string) {
     a.mu.Lock()
-    defer a.mu.Unlock()
-    if a.remote.LauncherURL == "" || a.remote.LauncherVersion == "" ||
-        a.remote.LauncherVersion == launcherBuild {
+    url, want = a.remote.LauncherURL, a.remote.LauncherVersion
+    a.mu.Unlock()
+    if url == "" || want == "" || want == launcherBuild {
         return "", ""
     }
-    return a.remote.LauncherURL, a.remote.LauncherVersion
+    if seen := readLauncherSeen(); seen != "" && seen == want {
+        return "", ""
+    }
+    return url, want
 }
 
 // downloadToFile — GET в файл с колбэком прогресса (для самообновления).
@@ -881,7 +922,7 @@ func (a *App) updateLauncher() {
     }
     defer atomic.StoreInt32(&a.busy, 0)
 
-    url, want := a.launcherUpdateReady()
+    url, want := a.launcherUpdateAvailable()
     if url == "" {
         a.syncStatus("Обновление не найдено — нажми «ОБНОВИТЬ» и попробуй снова.")
         return
@@ -900,12 +941,21 @@ func (a *App) updateLauncher() {
     dir := filepath.Dir(exe)
     tmp := filepath.Join(dir, "Rust263Launcher.update")
 
-    a.syncStatus("Скачиваю обновление лаунчера…")
-    if err := downloadToFile(url, tmp, func(done, total int64) {
+    progress := func(done, total int64) {
         a.syncStatus(fmt.Sprintf("Скачиваю обновление лаунчера: %d МБ / %d МБ", done/1024/1024, total/1024/1024))
-    }); err != nil {
+    }
+    a.syncStatus("Скачиваю обновление лаунчера…")
+    derr := downloadToFile(url, tmp, progress)
+    if derr != nil {
+        // raw бывает недоступен у части провайдеров — вторая попытка через зеркало
+        if m := a2s.MirrorURL(url); m != "" {
+            a.syncStatus("Прямая ссылка не отвечает — пробую зеркало…")
+            derr = downloadToFile(m, tmp, progress)
+        }
+    }
+    if derr != nil {
         os.Remove(tmp)
-        walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось скачать новый exe:\n"+err.Error(), walk.MsgBoxIconError)
+        walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось скачать новый exe:\n"+derr.Error(), walk.MsgBoxIconError)
         return
     }
     if fi, ferr := os.Stat(tmp); ferr != nil || fi.Size() < 2*1024*1024 {
@@ -940,6 +990,7 @@ func (a *App) updateLauncher() {
         final := filepath.Join(dir, "Rust263Launcher_new.exe")
         _ = os.Remove(final)
         if err2 := os.Rename(tmp, final); err2 == nil {
+            writeLauncherSeen(want)
             walk.MsgBox(a.mw, "Обновление скачано",
                 "Новая версия ("+want+") лежит рядом:\n"+final+"\n\nЗапусти её — старый файл можно удалить.",
                 walk.MsgBoxIconInformation)
@@ -954,6 +1005,7 @@ func (a *App) updateLauncher() {
         return
     }
     a.syncStatus("Обновление готово, перезапускаюсь…")
+    writeLauncherSeen(want)
     cmd := exec.Command(exe)
     cmd.Dir = dir
     if serr := cmd.Start(); serr != nil {
