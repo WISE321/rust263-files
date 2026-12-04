@@ -1,6 +1,7 @@
 package a2s
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,11 +78,11 @@ func TestParseServersArray(t *testing.T) {
 
 func TestParseConfigFull(t *testing.T) {
 	data := []byte(`{"servers":[{"name":"A","host":"1.2.3.4","port":28015}],
-                "downloadUrl":"http://example.com/client.zip",
-                "notice":"Сервер переехал",
-                "clientVersion":"2025-01-27",
-                "discord":"https://discord.gg/example",
-                "telegram":"https://t.me/example"}`)
+		"downloadUrl":"http://example.com/client.zip",
+		"notice":"Сервер переехал",
+		"clientVersion":"2025-01-27",
+		"discord":"https://discord.gg/example",
+		"telegram":"https://t.me/example"}`)
 	cfg, err := ParseConfig(data)
 	if err != nil || len(cfg.Servers) != 1 || cfg.Servers[0].Port != 28015 {
 		t.Fatalf("cfg=%+v err=%v", cfg, err)
@@ -108,9 +109,9 @@ func TestParseConfigGarbage(t *testing.T) {
 
 func TestParseNewsWrapped(t *testing.T) {
 	data := []byte(`{"news":[
-                {"date":"04.12","title":"Лаунчер обновлён","text":"Новый дизайн"},
-                {"date":"01.12","title":"Вайп","text":""}
-        ]}`)
+		{"date":"04.12","title":"Лаунчер обновлён","text":"Новый дизайн"},
+		{"date":"01.12","title":"Вайп","text":""}
+	]}`)
 	items, err := ParseNews(data)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("items=%+v err=%v", items, err)
@@ -135,5 +136,39 @@ func TestParseNewsEmpty(t *testing.T) {
 	}
 	if _, err := ParseNews([]byte(`мусор`)); err == nil {
 		t.Error("ожидали ошибку на мусорном news.json")
+	}
+}
+
+func TestMirrorURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"https://raw.githubusercontent.com/WISE321/rust263-files/main/servers.json",
+			"https://cdn.jsdelivr.net/gh/WISE321/rust263-files@main/servers.json"},
+		{"https://raw.githubusercontent.com/WISE321/rust263-files/main/Rust263Launcher.exe?nocache=1",
+			"https://cdn.jsdelivr.net/gh/WISE321/rust263-files@main/Rust263Launcher.exe"},
+		{"https://raw.githubusercontent.com/USER/re-p.o/dev/dir/file.txt",
+			"https://cdn.jsdelivr.net/gh/USER/re-p.o@dev/dir/file.txt"},
+		{"https://example.com/file.zip", ""},
+		{"https://cdn.jsdelivr.net/gh/u/r@main/f.json", ""},
+		{"https://raw.githubusercontent.com/only/two/", ""},
+	}
+	for _, c := range cases {
+		if got := MirrorURL(c.in); got != c.want {
+			t.Errorf("MirrorURL(%q) = %q, нужно %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestCacheBustURL(t *testing.T) {
+	raw := "https://raw.githubusercontent.com/u/r/main/f.json"
+	if got := cacheBustURL(raw); !strings.HasPrefix(got, raw+"?nocache=") {
+		t.Errorf("cacheBustURL(%q) = %q — нет cache-buster", raw, got)
+	}
+	withQ := "https://raw.githubusercontent.com/u/r/main/f.json?x=1"
+	if got := cacheBustURL(withQ); got != withQ {
+		t.Errorf("ссылка с параметрами не должна меняться: %q", got)
+	}
+	other := "https://cdn.jsdelivr.net/gh/u/r@main/f.json"
+	if got := cacheBustURL(other); got != other {
+		t.Errorf("не raw — не трогаем: %q", got)
 	}
 }
