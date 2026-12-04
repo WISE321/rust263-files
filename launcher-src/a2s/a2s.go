@@ -264,7 +264,7 @@ func FetchNews(url string) ([]NewsItem, bool) {
         }
         defer resp.Body.Close()
         if resp.StatusCode != http.StatusOK {
-                return Config{}, false
+                return nil, false
         }
         data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
         if err != nil {
