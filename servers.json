@@ -1,5 +1,12 @@
 {
   "servers": [
-    { "name": "Rust 263 Private", "host": "ТВОЙ_ПУБЛИЧНЫЙ_IP", "port": 28015 }
-  ]
+    { "name": "Rust 263 Private", "host": "127.0.0.1", "port": 28015 }
+  ],
+  "downloadUrl": "",
+  "clientVersion": "",
+  "notice": "",
+  "discord": "",
+  "telegram": "",
+  "launcherVersion": "27.01.2025",
+  "launcherUrl": "https://raw.githubusercontent.com/WISE321/rust263-files/main/Rust263Launcher.exe"
 }
