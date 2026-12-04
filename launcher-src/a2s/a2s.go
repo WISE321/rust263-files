@@ -284,7 +284,7 @@ func ParseNews(data []byte) ([]NewsItem, error) {
 		return wrapped.News, nil
 	}
 	var arr []NewsItem
-	if err := json.Unmarshal(data, &arr); err == nil && len(arr) > 0 {
+	if err := json.Unmarshal(data, &arr); err == nil && arr != nil {
 		return arr, nil
 	}
 	return nil, errors.New("не удалось разобрать news.json")
