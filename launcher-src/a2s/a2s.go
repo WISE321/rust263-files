@@ -171,11 +171,12 @@ type Config struct {
 	Servers         []Server `json:"servers"`
 	DownloadURL     string   `json:"downloadUrl"`
 	DownloadMirrors []string `json:"downloadMirrors"` // запасные ссылки на архив клиента (пробуются по очереди, если основной недоступен)
+	ClientManifest  string   `json:"clientManifest"`  // client-manifest.json: части архива + SHA-256 (новая схема скачивания), пусто = цельный архив по downloadUrl
 	Notice          string   `json:"notice"`
 	ClientVersion   string   `json:"clientVersion"`
-	Discord         string   `json:"discord"`         // ссылка на Discord (пусто = кнопка-заглушка)
-	Telegram        string   `json:"telegram"`        // ссылка на Telegram (пусто = кнопка-заглушка)
-	NewsURL         string   `json:"newsUrl"`         // свой URL news.json (пусто = вшитый GitHub)
+	Discord         string   `json:"discord"`  // ссылка на Discord (пусто = кнопка-заглушка)
+	Telegram        string   `json:"telegram"` // ссылка на Telegram (пусто = кнопка-заглушка)
+	NewsURL         string   `json:"newsUrl"`  // свой URL news.json (пусто = вшитый GitHub)
 	LauncherURL     string   `json:"launcherUrl"`     // новый exe лаунчера (самообновление)
 	LauncherVersion string   `json:"launcherVersion"` // метка версии лаунчера (≠ сборке = есть апдейт)
 }
