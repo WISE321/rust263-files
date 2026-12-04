@@ -1,0 +1,593 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"rust263launcher/a2s"
+
+	"github.com/lxn/walk"
+	dec "github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
+	"golang.org/x/sys/windows"
+)
+
+// ---------------------------------------------------------------- карточки серверов
+
+type cardRow struct {
+	dotCol  walk.Color
+	name    string
+	chips   []string // статус / карта / пинг / IP (как чипы в референсе)
+	players string
+}
+
+// serverAt возвращает сервер по индексу (с защитой от выхода за границы).
+func (a *App) serverAt(idx int) (a2s.Server, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx < 0 || idx >= len(a.servers) {
+		idx = 0
+	}
+	if idx >= len(a.servers) {
+		return a2s.Server{}, false
+	}
+	return a.servers[idx], true
+}
+
+func (a *App) cardClicked(idx int) {
+	now := time.Now()
+	dbl := idx == a.lastClickIdx && now.Sub(a.lastClick) < 450*time.Millisecond
+	a.lastClick, a.lastClickIdx = now, idx
+	a.selIdx = idx
+	a.applySelUI()
+	if dbl {
+		if srv, ok := a.serverAt(idx); ok {
+			a.play(srv)
+		}
+	}
+}
+
+func (a *App) applySelUI() {
+	for i := range a.cards {
+		if a.cards[i].root != nil {
+			a.cards[i].root.Invalidate() // рамка/подсветка выбранной — в Paint
+		}
+	}
+}
+
+// syncCards собирает строки карточек (в фоновом потоке) и рисует их в UI.
+func (a *App) syncCards() {
+	a.mu.Lock()
+	rows := make([]cardRow, 0, len(a.servers))
+	total, maxP := 0, 0
+	for i := range a.servers {
+		st, ok := a.state[i]
+		ipChip := "IP " + a.servers[i].Host + ":" + strconv.Itoa(a.servers[i].Port)
+		r := cardRow{dotCol: colTextDim, name: a.servers[i].Name, players: "—"}
+		switch {
+		case !ok:
+			r.chips = []string{"проверка…", ipChip}
+		case st.Online && st.Players >= 0:
+			r.dotCol = colOk
+			r.players = fmt.Sprintf("%d/%d", st.Players, st.Max)
+			r.chips = []string{"● онлайн"}
+			if st.Map != "" {
+				r.chips = append(r.chips, st.Map)
+			}
+			if st.PingMs > 0 {
+				r.chips = append(r.chips, fmt.Sprintf("%d мс", st.PingMs))
+			}
+			r.chips = append(r.chips, ipChip)
+			total += st.Players
+			if st.Max > 0 {
+				maxP += st.Max
+			}
+		case st.Online:
+			r.dotCol = colOk
+			r.players = "?"
+			r.chips = []string{"● онлайн", ipChip}
+		default:
+			r.dotCol = colBad
+			r.chips = []string{"● не в сети", ipChip}
+		}
+		rows = append(rows, r)
+	}
+	a.mu.Unlock()
+	a.mw.Synchronize(func() { a.applyCardsUI(rows, total, maxP) })
+}
+
+// applyCardsUI выполняется в UI-потоке: обновляет данные карточек и
+// перерисовывает их (само рисование — в Paint из serverCard).
+func (a *App) applyCardsUI(rows []cardRow, total, maxP int) {
+	for i := range a.cards {
+		c := &a.cards[i]
+		if c.root == nil {
+			continue
+		}
+		if i < len(rows) {
+			c.shown = true
+			c.name = rows[i].name
+			c.chips = rows[i].chips
+			c.players = rows[i].players
+			c.dotCol = rows[i].dotCol
+			c.root.SetVisible(a.filter == "" || strings.Contains(strings.ToLower(rows[i].name), a.filter))
+		} else {
+			c.shown = false
+			c.root.SetVisible(false)
+		}
+		c.root.Invalidate()
+	}
+	if a.playersLbl != nil {
+		a.playersLbl.SetText(fmt.Sprintf("в сети: %d/%d", total, maxP))
+	}
+}
+
+// setFilter — поиск по имени сервера из шапки вкладки СЕРВЕРА (UI-поток).
+func (a *App) setFilter(q string) {
+	a.filter = strings.ToLower(strings.TrimSpace(q))
+	for i := range a.cards {
+		c := &a.cards[i]
+		if c.root == nil {
+			continue
+		}
+		c.root.SetVisible(c.shown && (a.filter == "" || strings.Contains(strings.ToLower(c.name), a.filter)))
+	}
+}
+
+// ---------------------------------------------------------------- обновление списка
+
+func (a *App) refreshServers() {
+	a.mu.Lock()
+	a.remote = loadConfig(a)
+	remoteCfg := a.remote // снимок для работы вне блокировки
+	a.servers = a.remote.Servers
+	if len(a.servers) == 0 {
+		a.servers = defaultServers
+	}
+	a.state = make(map[int]a2s.ServerInfo)
+	// восстановить выбор последнего сервера
+	sel := 0
+	if a.settings.LastServer != "" {
+		for i, s := range a.servers {
+			if net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) == a.settings.LastServer {
+				sel = i
+				break
+			}
+		}
+	}
+	a.selIdx = sel
+	a.mu.Unlock()
+
+	// новости: newsUrl из конфига -> из настроек -> вшитый GitHub
+	newsURL := remoteCfg.NewsURL
+	if newsURL == "" {
+		newsURL = a.settings.NewsURL
+	}
+	if newsURL == "" {
+		newsURL = defaultNewsURL
+	}
+	if items, ok := a2s.FetchNews(newsURL); ok {
+		a.mu.Lock()
+		a.newsItems = items
+		a.mu.Unlock()
+	}
+
+	a.syncVersions()
+	a.syncNews()
+	a.syncCards()
+
+	var wg sync.WaitGroup
+	for i := range a.servers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			a.mu.Lock()
+			srv := a.servers[i]
+			a.mu.Unlock()
+
+			info, err := a2s.QueryA2S(srv.Host, srv.Port, 3*time.Second)
+
+			a.mu.Lock()
+			if err == nil {
+				a.state[i] = *info
+			} else {
+				a.state[i] = a2s.ServerInfo{Online: false}
+			}
+			a.mu.Unlock()
+			a.syncCards()
+		}(i)
+	}
+	wg.Wait()
+}
+
+// ---------------------------------------------------------------- новости/версии
+
+// syncVersions — строки «установлена/актуальная» на вкладке ЗАГРУЗКИ плюс
+// блок «доступна новая версия лаунчера» (launcherVersion из servers.json).
+func (a *App) syncVersions() {
+	a.mu.Lock()
+	remote := a.remote.ClientVersion
+	a.mu.Unlock()
+	lURL, lVer := a.launcherUpdateAvailable()
+	local := localVersion(a.settings.GameDir)
+	upd := lURL != "" && lVer != ""
+	a.mw.Synchronize(func() {
+		if a.verLocal != nil {
+			if local == "" {
+				a.verLocal.SetText("Установленная версия: клиент не установлен")
+			} else {
+				a.verLocal.SetText("Установленная версия: " + local)
+			}
+		}
+		if a.verRemote != nil {
+			if remote == "" {
+				a.verRemote.SetText("Актуальная версия: — (не задана в servers.json)")
+			} else {
+				a.verRemote.SetText("Актуальная версия: " + remote)
+			}
+		}
+		if a.lblUpdate != nil {
+			a.lblUpdate.SetVisible(remote != "" && local != remote)
+		}
+		if a.lblLauncherUpd != nil {
+			if upd {
+				a.lblLauncherUpd.SetText("Доступна новая версия ЛАУНЧЕРА (" + lVer + ") — жми «ОБНОВИТЬ ЛАУНЧЕР», лаунчер обновится сам.")
+				a.lblLauncherUpd.SetVisible(true)
+			} else {
+				a.lblLauncherUpd.SetVisible(false)
+			}
+		}
+		if a.launcherBtn != nil {
+			a.launcherBtn.SetVisible(upd)
+		}
+		if a.updateBar != nil {
+			// полоса внизу окна: видна всё время, пока есть апдейт — в том
+			// числе после отказа («Нет») в стартовом диалоге обновления
+			a.updateBar.SetVisible(upd)
+		}
+		// самообновление: один раз за сессию сразу предлагаем обновиться
+		if upd && atomic.CompareAndSwapInt32(&a.updateAsked, 0, 1) {
+			if walk.MsgBox(a.mw, "Обновление лаунчера",
+				"Доступна новая версия лаунчера ("+lVer+").\nОбновить сейчас? Лаунчер сам скачает её и перезапустится.",
+				walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+				go a.updateLauncher()
+			}
+		}
+	})
+}
+
+// syncNews — текст вкладки НОВОСТИ (объявление + версия + справка).
+func (a *App) syncNews() {
+	a.mu.Lock()
+	cfg := a.remote
+	items := a.newsItems
+	a.mu.Unlock()
+
+	var b strings.Builder
+	if cfg.ClientVersion != "" && localVersion(a.settings.GameDir) != cfg.ClientVersion {
+		b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
+			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
+	}
+	if lURL, lVer := a.launcherUpdateAvailable(); lURL != "" {
+		b.WriteString("ВАЖНО: вышла новая версия ЛАУНЧЕРА (" + lVer +
+			"). Вкладка «ЗАГРУЗКИ» → «ОБНОВИТЬ ЛАУНЧЕР» — он заменится сам.\n\n")
+	}
+	if len(items) > 0 {
+		for _, n := range items {
+			b.WriteString("■ ")
+			if n.Date != "" {
+				b.WriteString("[" + n.Date + "] ")
+			}
+			b.WriteString(n.Title + "\n")
+			if n.Text != "" {
+				b.WriteString(n.Text + "\n")
+			}
+			b.WriteString("\n")
+		}
+	} else if cfg.Notice != "" {
+		b.WriteString(cfg.Notice + "\n\n")
+	} else {
+		b.WriteString("Новостей пока нет.\n\n")
+	}
+	b.WriteString("— подключение: вкладка «СЕРВЕРА», выбери сервер и жми ИГРАТЬ (нужен запущенный Steam и лицензия Rust);\n" +
+		"— установка и обновление клиента: вкладка «ЗАГРУЗКИ»;\n" +
+		"— наш Discord и Telegram — кнопки в левом меню;\n" +
+		"— статус серверов обновляется раз в минуту, IP можно скопировать кнопкой «IP» на карточке.\n\n" +
+		"Сборка лаунчера: " + launcherBuild)
+	text := b.String()
+	a.mw.Synchronize(func() {
+		if a.newsEdit != nil {
+			a.newsEdit.SetText(text)
+		}
+	})
+}
+
+// ---------------------------------------------------------------- обновление лаунчера
+
+// launcherUpdateAvailable — есть ли обновление самого лаунчера: в servers.json
+// заданы launcherUrl + launcherVersion, версия отличается от этой сборки и от
+// той, которую мы уже успешно ставили (см. launcherSeenPath).
+func (a *App) launcherUpdateAvailable() (url, want string) {
+	a.mu.Lock()
+	url, want = a.remote.LauncherURL, a.remote.LauncherVersion
+	a.mu.Unlock()
+	if url == "" || want == "" || want == launcherBuild {
+		return "", ""
+	}
+	if seen := readLauncherSeen(); seen != "" && seen == want {
+		return "", ""
+	}
+	return url, want
+}
+
+// downloadToFile — GET в файл с колбэком прогресса (для самообновления).
+func downloadToFile(url, dst string, onProgress func(done, total int64)) error {
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	total := resp.ContentLength
+	var done int64
+	buf := make([]byte, 256*1024)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			done += int64(n)
+			if onProgress != nil && total > 0 && done/(8*1024*1024) != (done-int64(n))/(8*1024*1024) {
+				onProgress(done, total) // каждые ~8 МБ
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// updateLauncher — самообновление без переустановки: качаем новый exe рядом
+// с текущим, переименовываем запущенный файл (Windows это разрешает), кладём
+// новый на его место и перезапускаемся. Если файл переименовать не удалось
+// (нет прав) — новый exe кладётся рядом как Rust263Launcher_new.exe и сразу
+// запускается: при старте он сам подменит старый файл (cleanupAfterUpdate).
+// Хвосты (_old.exe, .update) подчищаются при каждом запуске — у игрока
+// всегда остаётся ровно один лаунчер.
+func (a *App) updateLauncher() {
+	if !atomic.CompareAndSwapInt32(&a.busy, 0, 1) {
+		a.syncStatus("Дождитесь завершения текущей загрузки.")
+		return
+	}
+	defer atomic.StoreInt32(&a.busy, 0)
+
+	url, want := a.launcherUpdateAvailable()
+	if url == "" {
+		a.syncStatus("Обновление не найдено — нажми «ОБНОВИТЬ» и попробуй снова.")
+		return
+	}
+	// GitHub raw кэширует файлы в CDN до ~5 минут: после замены exe в репо
+	// можно получить старый. Для raw-ссылок добавляем параметр-бастер —
+	// CDN отдаёт свежий файл; другие хостинги не трогаем.
+	if strings.Contains(url, "raw.githubusercontent.com") && !strings.Contains(url, "?") {
+		url += fmt.Sprintf("?nocache=%d", time.Now().Unix())
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось определить путь exe: "+err.Error(), walk.MsgBoxIconError)
+		return
+	}
+	dir := filepath.Dir(exe)
+	tmp := filepath.Join(dir, "Rust263Launcher.update")
+
+	progress := func(done, total int64) {
+		a.syncStatus(fmt.Sprintf("Скачиваю обновление лаунчера: %d МБ / %d МБ", done/1024/1024, total/1024/1024))
+	}
+	a.syncStatus("Скачиваю обновление лаунчера…")
+	derr := downloadToFile(url, tmp, progress)
+	if derr != nil {
+		// raw бывает недоступен у части провайдеров — вторая попытка через зеркало
+		if m := a2s.MirrorURL(url); m != "" {
+			a.syncStatus("Прямая ссылка не отвечает — пробую зеркало…")
+			derr = downloadToFile(m, tmp, progress)
+		}
+	}
+	if derr != nil {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось скачать новый exe:\n"+derr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	if fi, ferr := os.Stat(tmp); ferr != nil || fi.Size() < 2*1024*1024 {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера",
+			"Скачанный файл слишком мал — по ссылке не exe-файл.\nПроверь launcherUrl в servers.json.",
+			walk.MsgBoxIconWarning)
+		return
+	}
+	// PE-заголовок: файл обязан начинаться с «MZ» — защита от HTML-страниц
+	// и битых загрузок, прошедших проверку размера.
+	mf, merr := os.Open(tmp)
+	if merr != nil {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось открыть скачанный файл: "+merr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	magic := make([]byte, 2)
+	_, mrerr := io.ReadFull(mf, magic)
+	mf.Close()
+	if mrerr != nil || string(magic) != "MZ" {
+		os.Remove(tmp)
+		walk.MsgBox(a.mw, "Обновление лаунчера",
+			"Скачанный файл не является exe (нет MZ-заголовка).\nПроверь launcherUrl в servers.json.",
+			walk.MsgBoxIconWarning)
+		return
+	}
+	old := filepath.Join(dir, "Rust263Launcher_old.exe")
+	_ = os.Remove(old)
+	if rerr := os.Rename(exe, old); rerr != nil {
+		// текущий файл не переименовался (права/антивирус) — кладём новый
+		// рядом под именем _new.exe и запускаем: при старте он сам подменит
+		// старый файл (cleanupAfterUpdate), двух лаунчеров не останется.
+		final := filepath.Join(dir, "Rust263Launcher_new.exe")
+		_ = os.Remove(final)
+		if err2 := os.Rename(tmp, final); err2 == nil {
+			writeLauncherSeen(want)
+			cmd := exec.Command(final)
+			cmd.Dir = dir
+			if serr := cmd.Start(); serr == nil {
+				os.Exit(0) // новый экземпляр уже стартовал — этот закрывается
+			}
+			walk.MsgBox(a.mw, "Обновление скачано",
+				"Новая версия ("+want+") скачана:\n"+final+"\n\nЗапусти её — она сама подменит старый лаунчер.",
+				walk.MsgBoxIconInformation)
+			return
+		}
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось записать новый exe: "+rerr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	if rerr := os.Rename(tmp, exe); rerr != nil {
+		_ = os.Rename(old, exe) // откат: возвращаем рабочий файл на место
+		walk.MsgBox(a.mw, "Обновление лаунчера", "Не удалось подменить exe: "+rerr.Error(), walk.MsgBoxIconError)
+		return
+	}
+	a.syncStatus("Обновление готово, перезапускаюсь…")
+	writeLauncherSeen(want)
+	cmd := exec.Command(exe)
+	cmd.Dir = dir
+	if serr := cmd.Start(); serr != nil {
+		walk.MsgBox(a.mw, "Обновление готово",
+			"Новая версия ("+want+") скачана:\n"+exe+"\n\nЗапусти её вручную.", walk.MsgBoxIconInformation)
+		return
+	}
+	os.Exit(0) // новый экземпляр уже стартовал — этот закрывается
+}
+
+// ---------------------------------------------------------------- выбор папки
+
+var (
+	dllShell32               = windows.NewLazySystemDLL("shell32.dll")
+	procSHBrowseForFolderW   = dllShell32.NewProc("SHBrowseForFolderW")
+	procSHGetPathFromIDListW = dllShell32.NewProc("SHGetPathFromIDListW")
+)
+
+// browseInfoW — BROWSEINFOW из shell32 (в lxn/win его нет): параметры
+// системного диалога выбора папки. Поля обязаны совпадать с настоящей
+// структурой WinAPI ТОЧНО: в ней НЕТ pidlRoot, и любое лишнее поле
+// сдвигает смещения — Windows читает pszDisplayName как NULL и при
+// нажатии «ОК» пишет имя папки по нулевому адресу (вылет лаунчера).
+type browseInfoW struct {
+	hwndOwner      uintptr
+	pszDisplayName *uint16 // буфер под отображаемое имя папки (MAX_PATH)
+	lpszTitle      *uint16
+	ulFlags        uint32
+	lpfn           uintptr // колбэк (не нужен)
+	lParam         uintptr
+	iImage         int32
+}
+
+// browseFolder — системный «Обзор папок» (как в установщиках): дерево папок
+// с кнопкой «Создать папку». Возвращает путь и флаг «не Отмена».
+func browseFolder(owner win.HWND, title string) (string, bool) {
+	titlePtr, err := windows.UTF16PtrFromString(title)
+	if err != nil {
+		return "", false
+	}
+	disp := make([]uint16, 260) // по документации буфер = MAX_PATH символов
+	bi := browseInfoW{
+		hwndOwner:      uintptr(owner),
+		pszDisplayName: &disp[0],
+		lpszTitle:      titlePtr,
+		// BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE
+		ulFlags: 0x0001 | 0x0010 | 0x0040,
+	}
+	pidl, _, _ := procSHBrowseForFolderW.Call(uintptr(unsafe.Pointer(&bi)))
+	if pidl == 0 {
+		return "", false // пользователь нажал Отмена
+	}
+	defer win.CoTaskMemFree(pidl)
+	// SHGetPathFromIDListW(pidl, buf) пишет путь в НАШ буфер и возвращает
+	// BOOL. Раньше буфер не передавали, а BOOL трактовали как указатель
+	// на путь — чтение по адресу 0x1 роняло лаунчер сразу после выбора.
+	buf := make([]uint16, 1024)
+	ok, _, _ := procSHGetPathFromIDListW.Call(pidl, uintptr(unsafe.Pointer(&buf[0])))
+	if ok == 0 {
+		return "", false
+	}
+	return windows.UTF16PtrToString(&buf[0]), true
+}
+
+// ---------------------------------------------------------------- настройки
+
+func (a *App) openSettings() {
+	var dlg *walk.Dialog
+	var leDir *walk.LineEdit
+
+	_, runErr := (dec.Dialog{
+		AssignTo:   &dlg,
+		Title:      "Настройки",
+		Background: dB(colSide),
+		MinSize:    dec.Size{Width: 560, Height: 240},
+		Layout:     dec.VBox{},
+		Children: []dec.Widget{
+			dec.Label{Text: "Папка игры (куда распаковать клиент):", TextColor: colText},
+			dec.Composite{
+				Layout: dec.HBox{MarginsZero: true, Spacing: 6},
+				Children: []dec.Widget{
+					dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`},
+					dec.PushButton{Text: "Обзор…", MinSize: dec.Size{Width: 90}, OnClicked: func() {
+						if p, ok := browseFolder(dlg.Handle(), "Выбери папку для установки клиента"); ok && p != "" {
+							leDir.SetText(p)
+						}
+					}},
+				},
+			},
+			dec.VSpacer{Size: 4},
+			dec.Label{Text: "Ссылки на клиент, список серверов и новости зашиты в лаунчер", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "и меняются только в репозитории (servers.json) — здесь их менять нельзя.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.VSpacer{StretchFactor: 1},
+			dec.Composite{
+				Layout: dec.HBox{},
+				Children: []dec.Widget{
+					dec.PushButton{Text: "Сохранить", OnClicked: func() {
+						if p := strings.TrimSpace(leDir.Text()); p != "" {
+							a.settings.GameDir = p
+						}
+						if err := saveSettings(a.settings); err != nil {
+							walk.MsgBox(dlg, "Ошибка", "Не удалось сохранить настройки: "+err.Error(), walk.MsgBoxIconError)
+							return
+						}
+						dlg.Accept()
+					}},
+					dec.HSpacer{},
+					dec.PushButton{Text: "Отмена", OnClicked: func() { dlg.Cancel() }},
+				},
+			},
+		},
+	}).Run(a.mw)
+	if runErr != nil {
+		return
+	}
+	go a.refreshServers()
+}
