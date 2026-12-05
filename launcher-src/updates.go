@@ -218,10 +218,17 @@ func (a *App) refreshServers() {
 func (a *App) syncVersions() {
 	a.mu.Lock()
 	remote := a.remote.ClientVersion
+	legacyOutdated := a.remote.LegacyClientOutdated
 	a.mu.Unlock()
 	lURL, lVer, lKey := a.launcherUpdateAvailable()
-	local := localVersion(a.resolveGameDir())
+	local, legacy := clientVersionInfo(a.resolveGameDir())
 	upd := lURL != "" && lVer != ""
+	// нужен ли апдейт КЛИЕНТА: (1) версия в servers.json отличается от
+	// установленной, ЛИБО (2) клиент стоит без метки версии (скачан вручную
+	// до появления лаунчера), а админ пометил такие установки устаревшими
+	// (legacyClientOutdated). Клиент вовсе не установлен (local == "") — не
+	// считаем это «обновлением»: его путь — вкладка ЗАГРУЗКИ, без попапов.
+	needClient := remote != "" && local != "" && (local != remote || (legacy && legacyOutdated))
 	a.mw.Synchronize(func() {
 		if a.verLocal != nil {
 			if local == "" {
@@ -238,7 +245,19 @@ func (a *App) syncVersions() {
 			}
 		}
 		if a.lblUpdate != nil {
-			a.lblUpdate.SetVisible(remote != "" && local != remote)
+			// РАНЬШЕ здесь был только SetVisible, а сам текст метки нигде не
+			// задавался (даже в declarative нет Text:) — строка включалась
+			// ПУСТОЙ, и игрок не видел уведомления об обновлении клиента.
+			// Теперь текст ставится явно при каждом показе.
+			if needClient {
+				a.lblUpdate.SetText("Доступна новая версия клиента (" + remote + ") — нажми «СКАЧАТЬ КЛИЕНТ», лаунчер скачает её по частям и распакует сам.")
+			}
+			a.lblUpdate.SetVisible(needClient)
+		}
+		if a.clientBar != nil {
+			// полоса обновления клиента внизу окна: горит всё время, пока есть
+			// апдейт — в том числе после отказа («Нет») в стартовом диалоге
+			a.clientBar.SetVisible(needClient)
 		}
 		if a.lblLauncherUpd != nil {
 			if upd {
@@ -286,6 +305,23 @@ func (a *App) syncVersions() {
 				}
 			}
 		}
+		// обновление КЛИЕНТА: стартовый вопрос — один раз за сессию
+		// (clientAsked) и только когда ничего не качается; «Нет»
+		// запоминается в client_declined.txt и не спрашивается снова до
+		// следующей версии. Полоса и красная строка видны в любом случае.
+		if needClient && atomic.LoadInt32(&a.busy) == 0 && atomic.CompareAndSwapInt32(&a.clientAsked, 0, 1) {
+			if readClientDeclined() == remote {
+				// уже отказывался от этой версии — тихо
+			} else if walk.MsgBox(a.mw, "Обновление клиента",
+				"Доступна новая версия клиента ("+remote+").\n"+
+					"Скачать сейчас? Лаунчер сам скачает её по частям и распакует.",
+				walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+				a.applyTabUI("dl")
+				go a.startDownload()
+			} else {
+				writeClientDeclined(remote)
+			}
+		}
 	})
 }
 
@@ -297,7 +333,10 @@ func (a *App) syncNews() {
 	a.mu.Unlock()
 
 	var b strings.Builder
-	if cfg.ClientVersion != "" && localVersion(a.resolveGameDir()) != cfg.ClientVersion {
+	// тот же критерий, что в syncVersions: версия отличается ЛИБО «ручная»
+	// установка (без метки) помечена в servers.json устаревшей
+	local, legacy := clientVersionInfo(a.resolveGameDir())
+	if cfg.ClientVersion != "" && local != "" && (local != cfg.ClientVersion || (legacy && cfg.LegacyClientOutdated)) {
 		b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
 			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
 	}
