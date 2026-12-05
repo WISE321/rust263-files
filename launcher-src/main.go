@@ -299,7 +299,8 @@ type App struct {
 	dlBtn          *walk.CustomWidget
 	cancelBtn      *walk.CustomWidget
 	launcherBtn    *walk.CustomWidget // «ОБНОВИТЬ ЛАУНЧЕР» (видна при апдейте)
-	updateBar      *walk.CustomWidget // полоса «доступно обновление» внизу окна
+	updateBar      *walk.CustomWidget // полоса «доступно обновление лаунчера» внизу окна
+	clientBar      *walk.CustomWidget // полоса «доступна новая версия клиента» внизу окна
 
 	// вкладки и сайдбар
 	pageNews, pageDl, pageSrv *walk.Composite
@@ -316,6 +317,7 @@ type App struct {
 	newsItems   []a2s.NewsItem // новости из news.json (GitHub, правятся админом)
 	busy        int32          // 1 = идёт скачивание
 	updateAsked int32          // авто-вопрос «обновить лаунчер?» уже был (1 раз за сессию)
+	clientAsked int32          // авто-вопрос «скачать новую версию клиента?» уже был (1 раз за сессию)
 	cancelDL    atomic.Bool
 	mu          sync.Mutex // защищает servers, state и remote
 
@@ -417,6 +419,29 @@ func writeLauncherUpdatedAt() {
 	_ = os.WriteFile(launcherUpdatedAtPath(), []byte(time.Now().Format(time.RFC3339)), 0o644)
 }
 
+// clientDeclinedPath — версия клиента, от которой игрок отказался в стартовом
+// окне обновления («Нет»): чтобы вопрос не всплывал при каждом запуске.
+// Полоса внизу окна и красная строка на вкладке ЗАГРУЗКИ остаются на месте —
+// обновиться можно в любой момент; следующая версия (другая метка в
+// servers.json) спросит снова.
+func clientDeclinedPath() string { return filepath.Join(appDir(), "client_declined.txt") }
+
+func readClientDeclined() string {
+	data, err := os.ReadFile(clientDeclinedPath())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func writeClientDeclined(ver string) {
+	if ver == "" {
+		return
+	}
+	_ = os.MkdirAll(appDir(), 0o755)
+	_ = os.WriteFile(clientDeclinedPath(), []byte(ver), 0o644)
+}
+
 // versionFilePath — метка версии клиента, лаунчер записывает её после
 // успешной распаковки и сверяет с clientVersion из servers.json.
 func versionFilePath(dir string) string { return filepath.Join(dir, "client_version.txt") }
@@ -426,17 +451,30 @@ func versionFilePath(dir string) string { return filepath.Join(dir, "client_vers
 // пустой): иначе первый запуск нового лаунчера предложил бы перекачать 22 ГБ.
 const legacyClientVersion = "263"
 
+// localVersion — установленная версия клиента (пусто = не установлен).
 func localVersion(dir string) string {
+	v, _ := clientVersionInfo(dir)
+	return v
+}
+
+// clientVersionInfo — версия клиента И признак «ручной установки без метки»:
+// legacy=true значит, что client_version.txt нет, но RustClient.exe на месте
+// (клиент скачан вручную до появления лаунчера, версия — договорная
+// legacyClientVersion). По этому признаку флаг legacyClientOutdated из
+// servers.json предлагает таким игрокам обновиться — иначе «ручные» клиенты
+// вечно считались свежими и предложение обновления до них не доходило
+// («обнова клиента не пришла»).
+func clientVersionInfo(dir string) (ver string, legacy bool) {
 	data, err := os.ReadFile(versionFilePath(dir))
 	if err == nil {
 		if v := strings.TrimSpace(string(data)); v != "" {
-			return v
+			return v, false
 		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "RustClient.exe")); err == nil {
-		return legacyClientVersion // клиент стоит, метки нет — считаем 263
+		return legacyClientVersion, true // клиент стоит, метки нет — считаем 263 и помечаем «ручную установку»
 	}
-	return ""
+	return "", false
 }
 
 // resolveGameDir — папка, в которой реально лежит RustClient.exe. Те, кто
@@ -990,6 +1028,26 @@ func main() {
 					},
 				},
 			},
+			// ─── полоса обновления КЛИЕНТА (внизу): видна, пока в servers.json
+			// версия новее установленной (или «ручная» установка помечена
+			// устаревшей) — в том числе после отказа в стартовом диалоге. Клик
+			// открывает вкладку ЗАГРУЗКИ и запускает скачивание.
+			dec.CustomWidget{
+				AssignTo:            &app.clientBar,
+				Visible:             false,
+				Background:          dB(colBg),
+				MinSize:             dec.Size{Height: 34},
+				MaxSize:             dec.Size{Height: 34},
+				InvalidatesOnResize: true,
+				PaintMode:           dec.PaintBuffered,
+				PaintPixels:         clientBarPaint(&app.clientBar),
+				OnMouseDown: func(x, y int, b walk.MouseButton) {
+					if b == walk.LeftButton {
+						app.applyTabUI("dl")
+						go app.startDownload()
+					}
+				},
+			},
 			// ─── полоса обновления (внизу, над строкой статуса): видна, когда в
 			// servers.json версия новее текущей сборки — в том числе после
 			// отказа («Нет») в стартовом диалоге обновления. Клик запускает
@@ -1047,7 +1105,7 @@ func main() {
 	// курсор-рука на кликабельных элементах
 	hand := walk.CursorHand()
 	for _, w := range []*walk.CustomWidget{
-		app.playBtn, app.dlBtn, app.cancelBtn, app.launcherBtn, app.updateBar,
+		app.playBtn, app.dlBtn, app.cancelBtn, app.launcherBtn, app.updateBar, app.clientBar,
 		app.tabNews, app.tabDl, app.tabSrv,
 		app.discordBtn, app.telegramBtn, app.settingsBtn, app.refreshBtn,
 	} {
