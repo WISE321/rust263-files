@@ -261,13 +261,16 @@ var (
 // ---------------------------------------------------------------- модель
 
 type Settings struct {
-	GameDir        string `json:"gameDir"`
-	DownloadURL    string `json:"downloadUrl"`
-	ServersURL     string `json:"serversUrl"`
-	NewsURL        string `json:"newsUrl"`        // свой news.json (пусто = вшитый GitHub)
-	LastServer     string `json:"lastServer"`     // host:port последнего сервера
-	GraphicsPreset string `json:"graphicsPreset"` // "", "low", "medium", "high" — пресет cfg/client.cfg
-	FpsLimit       string `json:"fpsLimit"`       // "", "60", "120", "144", "240", "0" (без лимита)
+	GameDir        string            `json:"gameDir"`
+	DownloadURL    string            `json:"downloadUrl"`
+	ServersURL     string            `json:"serversUrl"`
+	NewsURL        string            `json:"newsUrl"`        // свой news.json (пусто = вшитый GitHub)
+	LastServer     string            `json:"lastServer"`     // host:port последнего сервера
+	GraphicsPreset string            `json:"graphicsPreset"` // "", "low", "medium", "high" — пресет cfg/client.cfg
+	FpsLimit       string            `json:"fpsLimit"`       // "", "60", "120", "144", "240", "0" (без лимита)
+	GfxOverrides   map[string]string `json:"gfxOverrides"`   // персональные настройки поверх пресета (id настройки -> значение)
+	MemMode        string            `json:"memMode"`        // "", "smooth1024", "smooth2048", "lowram" — режим памяти (gc.buffer/gc.interval)
+	PriorityHigh   bool              `json:"priorityHigh"`   // запускать игру с высоким приоритетом
 }
 
 type cardWidgets struct {
@@ -540,16 +543,22 @@ func (a *App) play(srv a2s.Server) {
 		}
 	}
 	a.saveLastServer(srv)
-	// пресет графики применяется перед каждым запуском: если игра на выходе
+	// настройки графики применяются перед каждым запуском: если игра на выходе
 	// переписала client.cfg своими значениями — лаунчер вернёт свои
 	if err := a.writeClientCfg(); err != nil {
-		a.syncStatus("Пресет графики не применён: " + err.Error())
+		a.syncStatus("Настройки графики не применены: " + err.Error())
 	}
-	cmd := exec.Command(exe, "+connect", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)))
+	args := []string{"+connect", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))}
+	// режим экрана/разрешение — параметры движка Unity, работают на любой сборке
+	args = append(args, launchScreenArgs(a.settings.GfxOverrides)...)
+	cmd := exec.Command(exe, args...)
 	cmd.Dir = a.settings.GameDir
 	if err := cmd.Start(); err != nil {
 		walk.MsgBox(a.mw, "Ошибка", "Не удалось запустить игру: "+err.Error(), walk.MsgBoxIconError)
 		return
+	}
+	if a.settings.PriorityHigh {
+		setHighPriority(cmd.Process.Pid)
 	}
 	a.syncStatus("Игра запускается и подключается к " + srv.Host + ":" + strconv.Itoa(srv.Port))
 }
