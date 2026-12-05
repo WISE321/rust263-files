@@ -180,7 +180,16 @@ func (a *App) downloadManifestWorker(m clientManifest, dir, version string) {
         _ = os.MkdirAll(partsDir, 0o755)
         archivePath := filepath.Join(parent, "Rust263_client.download")
 
-        if version == "" {
+        // Метка версии берётся из МАНИФЕСТА, а не из servers.json: манифест
+        // обновляется workflow сразу после публикации релиза client-* и всегда
+        // соответствует тому, что сейчас реально скачается. servers.json может
+        // отставать (кэш CDN, ручное обновление администратором): если записать
+        // в client_version.txt отстающую метку, после установки лаунчер будет
+        // считать свежую сборку «старой». Плюс золотое правило релизов: новая
+        // сборка клиента обязана получать НОВУЮ метку версии (263 → 263.1 …)
+        // и в манифесте, и в servers.json — одинаковые метки уведомление об
+        // обновлении не порождают никогда («обнова клиента не пришла»).
+        if m.Version != "" {
                 version = m.Version
         }
         total := m.totalSize()
@@ -226,7 +235,7 @@ func (a *App) downloadManifestWorker(m clientManifest, dir, version string) {
         }
 
         // склеиваем части в один архив, одновременно считая его SHA-256
-        a.syncStatus("Склеивание архива (это может занять пару минут)…")
+        a.syncStatus("Склеивание архива (это может занять пару минуты)…")
         a.syncProgress(0)
         got, jerr := joinParts(partsDir, m, archivePath)
         if jerr != nil {

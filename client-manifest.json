@@ -1,5 +1,5 @@
 {
-  "version": "263",
+  "version": "263.1",
   "archive": "rust_client_263.rar",
   "size": 22440350928,
   "sha256": "f231a1a9c099ce04bd314d9cb601d3fbb9ab749ca4cc556cdf9502d71d017f0c",
@@ -25,7 +25,7 @@
     {
       "file": "rust_client_263.rar.004",
       "size": 1996488704,
-      "sha256": "488bead56decc282a8b30d87a65b1c7128ec0955907093a44d4adfb1981a6a3a",
+      "sha256": "488bead56decc2842a8b30d87a65b1c7128ec0955907093a44d4adfb1981a6a3a",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.004"
     },
     {
