@@ -1,0 +1,84 @@
+# ============================================================================
+# ЭТОТ ФАЙЛ — КОПИЯ WORKFLOW ДЛЯ РУЧНОЙ УСТАНОВКИ.
+# GitHub-интеграция ассистента не имеет права писать в .github/workflows/
+# (403 Resource not accessible by integration).
+#
+# КАК ВКЛЮЧИТЬ (1 минута, через веб-интерфейс GitHub):
+#   1. Открой репозиторий → папку .github/workflows
+#   2. Add file → Create new file → имя: client-release.yml
+#   3. Вставь содержимое НИЖЕ строки-разделителя (всё, что после ====)
+#   4. Commit changes
+#
+# БЕЗ ЭТОГО WORKFLOW ВСЁ РАБОТАЕТ: после публикации релиза client-* выполни
+#   python3 tools/pack_client.py publish-manifest client-<версия>
+# и закинь полученный client-manifest.json в корень репозитория
+# (или попроси ассистента — он может пушить обычные файлы).
+# ============================================================================
+name: Манифест клиента
+
+# Событийная раздача клиента (обновление ровно после загрузки, без расписания):
+# админ публикует релиз с тегом client-* и приложенными частями архива +
+# manifest.json (tools/pack_client.py). Workflow сразу после публикации берёт
+# manifest.json из релиза, подставляет прямые ссылки на части, пишет
+# client-manifest.json в корень репозитория и обновляет clientVersion в
+# servers.json. Лаунчер при запуске сверяет версию и докачивает клиент.
+#
+# ВАЖНО: части и manifest.json загружаются в ЧЕРНОВИК релиза, потом релиз
+# публикуется — событие published срабатывает один раз, уже с файлами.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  manifest:
+    if: startsWith(github.event.release.tag_name, 'client-')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Скачать manifest.json из релиза
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -e
+          gh release download "$TAG" -p manifest.json -D .release || {
+            echo "::error::В релизе $TAG нет manifest.json — приложи его к частям архива (tools/pack_client.py)."
+            exit 1
+          }
+
+      - name: Собрать client-manifest.json и обновить clientVersion
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json, os, datetime
+          tag = os.environ["TAG"]
+          m = json.load(open(".release/manifest.json", encoding="utf-8"))
+          base = f"https://github.com/WISE321/rust263-files/releases/download/{tag}/"
+          for p in m.get("parts", []):
+              p["url"] = base + p["file"]
+          m["updated"] = datetime.date.today().isoformat()
+          m.pop("note", None)
+          json.dump(m, open("client-manifest.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          version = m.get("version") or tag.removeprefix("client-")
+          s = json.load(open("servers.json", encoding="utf-8"))
+          s["clientVersion"] = version
+          json.dump(s, open("servers.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          open(os.environ["GITHUB_ENV"], "a").write(f"VERSION={version}\n")
+          PY
+
+      - name: Коммит манифеста
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add client-manifest.json servers.json
+          git commit -m "Манифест клиента: версия $VERSION (релиз $TAG) [skip ci]" || echo "изменений нет"
+          git push
