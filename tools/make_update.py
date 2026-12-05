@@ -13,9 +13,9 @@ make_update.py — инкрементальные обновления клие�
 всё нужное для релиза:
 
   1) diff — собрать патч-пакет. --old-dir — папка ТЕКУЩЕЙ опубликованной
-     сборки (у админа это обычно D:\\\\rust\\\\rust_client_263 — клиент ДО
+     сборки (у админа это обычно D:\\rust\\rust_client_263 — клиент ДО
      оптимизации), --new-dir — папка НОВОЙ (оптимизированной) сборки:
-       python make_update.py diff --old-dir "D:\\\\rust\\\\rust_client_263" --new-dir "D:\\\\rust\\\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
+       python make_update.py diff --old-dir "D:\\rust\\rust_client_263" --new-dir "D:\\rust\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
      Если оптимизация делалась прямо в единственной папке, старую сборку
      достают из архива первой публикации (многотомный rust_client_263.rar
      открывается файлом .rar.001) и распаковывают в ЧИСТУЮ папку.
@@ -30,7 +30,7 @@ make_update.py — инкрементальные обновления клие�
   2) apply-cfg — вшить оптимизацию (cfg/client.cfg из tools/client-optimization)
      в папку клиента ПЕРЕД сборкой новой полной сборки (rar пакуй уже после этого;
      режим diff вшивает cfg в патч сам, отдельно запускать не нужно):
-       python make_update.py apply-cfg --client-dir "D:\\\\rust\\\\Rust263_new"
+       python make_update.py apply-cfg --client-dir "D:\\rust\\Rust263_new"
 
   3) merge --push — влить секцию «update» в манифест, закоммитить
      манифест в корень репозитория и поднять clientVersion в servers.json:
@@ -102,7 +102,7 @@ def sha256_file(path: str) -> str:
 
 
 def excluded(rel: str, patterns) -> bool:
-    rel = rel.replace("\\\\", "/")
+    rel = rel.replace("\\", "/")
     for pat in patterns:
         if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel.lower(), pat.lower()):
             return True
@@ -120,7 +120,7 @@ def scan_dir(root: str, patterns):
         dirnames.sort()
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root).replace("\\\\", "/")
+            rel = os.path.relpath(full, root).replace("\\", "/")
             if excluded(rel, patterns):
                 continue
             if not os.path.isfile(full):  # симлинки и пропавшее пропускаем
@@ -173,19 +173,19 @@ def inject_optimized_cfg(client_dir: str) -> str:
         shutil.copyfile(cfg_path, cfg_path + ".bak")
         backed = True
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
-    with open(cfg_path, "w", encoding="utf-8", newline="\\n") as f:
+    with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return "backup" if backed else "written"
 
 
 def drive_roots():
-    """Корни всех доступных дисков (C:\\\\, D:\\\\…); вне Windows — корень ФС."""
+    """Корни всех доступных дисков (C:\\, D:\\…); вне Windows — корень ФС."""
     if os.name != "nt":
         return [os.sep]
     import string
     roots = []
     for letter in string.ascii_uppercase:
-        p = letter + ":\\\\"
+        p = letter + ":\\"
         try:
             if os.path.isdir(p):
                 roots.append(p)
@@ -233,7 +233,7 @@ def hint_client_dirs(old_dir: str) -> str:
     where = "рядом с " + parent
     if not found:
         # рядом пусто — ищем по корням всех дисков: папка клиента часто лежит
-        # в другом месте (например, C:\\rust_client_263), а не рядом с путём,
+        # в другом месте (например, C:\rust_client_263), а не рядом с путём,
         # который вписали в команду по памяти
         print("Ищу папки клиента на всех дисках…")
         for root in drive_roots():
@@ -243,43 +243,43 @@ def hint_client_dirs(old_dir: str) -> str:
     if not found:
         return ("Папки клиента не нашлись ни рядом с " + parent +
                 ", ни на дисках — проверь путь.")
-    lines = "\\n".join(f"  - {p}" for p in found[:12])
-    more = "" if len(found) <= 12 else "\\n  … и ещё " + str(len(found) - 12)
-    return "Папки клиента, найденные " + where + ":\\n" + lines + more
+    lines = "\n".join(f"  - {p}" for p in found[:12])
+    more = "" if len(found) <= 12 else "\n  … и ещё " + str(len(found) - 12)
+    return "Папки клиента, найденные " + where + ":\n" + lines + more
 
 
 def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes, inject_cfg=True):
     patterns = DEFAULT_EXCLUDES + list(extra_excludes)
     if not os.path.isdir(old_dir):
         sys.exit(
-            f"Папка старого клиента не найдена: {old_dir}\\n"
-            "\\n"
-            "--old-dir — это папка ТЕКУЩЕЙ ОПУБЛИКОВАННОЙ сборки (то, что сейчас\\n"
-            "качается из релиза), а НЕ папка с оптимизацией. Если твой клиент\\n"
-            "лежит в папке rust_client_263 (или как её ещё назвали) — просто\\n"
-            "укажи её путь, переименовывать не нужно:\\n"
-            f'  python make_update.py diff --old-dir "D:\\\\rust\\\\rust_client_263" --new-dir "{new_dir}" --version {version} --from-version {from_version} --tag client-263\\n'
-            "\\n"
-            + hint_client_dirs(old_dir) + "\\n"
-            "\\n"
-            "Если подходящей папки нет — достань старую сборку из архива:\\n"
-            "  а) архив остался на диске — распакуй его в ЧИСТУЮ папку\\n"
-            "     (многотомный архив открывается файлом .rar.001):\\n"
-            f"       rar x D:\\\\rust\\\\rust_client_263.rar {old_dir}\\\\\\n"
-            "  б) архива нет — скачай части из релиза и распакуй так же.\\n"
-            "\\n"
-            "Сравнение идёт по SHA-256 каждого файла: лишние/чужие файлы в старой\\n"
-            "папке попадут в список remove патча, поэтому распаковывай в чистую папку\\n"
+            f"Папка старого клиента не найдена: {old_dir}\n"
+            "\n"
+            "--old-dir — это папка ТЕКУЩЕЙ ОПУБЛИКОВАННОЙ сборки (то, что сейчас\n"
+            "качается из релиза), а НЕ папка с оптимизацией. Если твой клиент\n"
+            "лежит в папке rust_client_263 (или как её ещё назвали) — просто\n"
+            "укажи её путь, переименовывать не нужно:\n"
+            f'  python make_update.py diff --old-dir "D:\\rust\\rust_client_263" --new-dir "{new_dir}" --version {version} --from-version {from_version} --tag client-263\n'
+            "\n"
+            + hint_client_dirs(old_dir) + "\n"
+            "\n"
+            "Если подходящей папки нет — достань старую сборку из архива:\n"
+            "  а) архив остался на диске — распакуй его в ЧИСТУЮ папку\n"
+            "     (многотомный архив открывается файлом .rar.001):\n"
+            f"       rar x D:\\rust\\rust_client_263.rar {old_dir}\\\n"
+            "  б) архива нет — скачай части из релиза и распакуй так же.\n"
+            "\n"
+            "Сравнение идёт по SHA-256 каждого файла: лишние/чужие файлы в старой\n"
+            "папке попадут в список remove патча, поэтому распаковывай в чистую папку\n"
             "и не указывай старой ту папку, где делалась оптимизация."
         )
     if not os.path.isdir(new_dir):
         sys.exit(
-            f"Папка нового клиента не найдена: {new_dir}\\n"
-            "\\n"
-            "--new-dir — это папка НОВОЙ (оптимизированной) сборки, с которой\\n"
-            "сравниваем: обычно это копия клиента, в которой делалась оптимизация\\n"
-            "(напр. D:\\\\rust\\\\Rust263_new).\\n"
-            "\\n"
+            f"Папка нового клиента не найдена: {new_dir}\n"
+            "\n"
+            "--new-dir — это папка НОВОЙ (оптимизированной) сборки, с которой\n"
+            "сравниваем: обычно это копия клиента, в которой делалась оптимизация\n"
+            "(напр. D:\\rust\\Rust263_new).\n"
+            "\n"
             + hint_client_dirs(new_dir)
         )
     if from_version == version:
@@ -292,11 +292,11 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
         if not os.path.isfile(os.path.join(d, "RustClient.exe")):
             nested = find_client_dirs(d, 2)
             if nested:
-                hint = "\\nВнутри неё нашлись папки клиента — возможно, нужен один из этих путей:\\n" + "\\n".join(f"  - {p}" for p in nested[:12])
+                hint = "\nВнутри неё нашлись папки клиента — возможно, нужен один из этих путей:\n" + "\n".join(f"  - {p}" for p in nested[:12])
             else:
-                hint = "\\nЕсли архив распаковался во вложенную папку — укажи путь до неё."
+                hint = "\nЕсли архив распаковался во вложенную папку — укажи путь до неё."
             sys.exit(
-                f"В {label} папке нет RustClient.exe: {d}\\n"
+                f"В {label} папке нет RustClient.exe: {d}\n"
                 f"Это не папка клиента (архив? чужая папка?).{hint}"
             )
 
@@ -338,13 +338,13 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
     # список изменений — чтобы перед заливкой глазами проверить состав патча
     lst = os.path.join(out_dir, "changed-files.txt")
     with open(lst, "w", encoding="utf-8") as f:
-        f.write("# вошли в патч (новые/изменившиеся файлы)\\n")
+        f.write("# вошли в патч (новые/изменившиеся файлы)\n")
         for rel in changed:
-            f.write(rel + "\\n")
+            f.write(rel + "\n")
         if removed:
-            f.write("\\n# будут удалены у игрока\\n")
+            f.write("\n# будут удалены у игрока\n")
             for rel in removed:
-                f.write(rel + "\\n")
+                f.write(rel + "\n")
 
     zip_path = os.path.join(out_dir, base_name + ".zip")
     total_new = sum(new_files[r][0] for r in changed)
@@ -356,7 +356,7 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
         for i, rel in enumerate(changed):
             z.write(os.path.join(new_dir, rel), arcname=rel)
             if (i + 1) % 200 == 0:
-                print(f"\\r  упаковано {i + 1}/{len(changed)}", end="", flush=True)
+                print(f"\r  упаковано {i + 1}/{len(changed)}", end="", flush=True)
     print()
 
     whole_sha = sha256_file(zip_path)
@@ -439,7 +439,7 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
     retro_note = ""
     if retro:
         retro_note = (
-            f"\\n\\nВАЖНО: тег {rel_tag} не совпадает с client-{version} — это «ретро-патч» "
+            f"\n\nВАЖНО: тег {rel_tag} не совпадает с client-{version} — это «ретро-патч» "
             f"в СТАРЫЙ релиз. Полная сборка в нём остаётся старой ({from_version}), а метка "
             f"версии станет {version}: клиент, установленный ПОСЛЕ публикации, получит старые "
             f"файлы под новой меткой. Когда будет время — пересобери полную сборку {version} "
@@ -599,7 +599,7 @@ def push_servers_json(version: str, patch_from: str):
         print(f"servers.json: clientVersion уже {version} — менять не нужно.")
         return
     cfg["clientVersion"] = version
-    content = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\\n").encode("utf-8")
+    content = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     commit_msg = f"servers.json: clientVersion {old or '—'} -> {version} (патч {patch_from} -> {version})"
     commit_sha = repo_file_put("servers.json", sha, content, commit_msg)[:10]
     print(f"servers.json закоммичен: clientVersion {old or '—'} -> {version} (main, {commit_sha}).")
@@ -656,7 +656,7 @@ def merge_manifests(full_path, update_path, tag, out_path, push=False):
         print("Патч опубликован полностью: манифест + servers.json.")
     else:
         print("Закинь этот файл в корень репозитория (или попроси ассистента),")
-        print(f"И ОБЯЗАТЕЛЬНО подними в servers.json clientVersion до \\"{m.get('version')}\\":")
+        print(f"И ОБЯЗАТЕЛЬНО подними в servers.json clientVersion до \"{m.get('version')}\":")
         print("пока там старая метка, лаунчер молчит — уведомление об обновлении не придёт никому.")
 
 
@@ -708,10 +708,10 @@ def main():
     elif args.cmd == "apply-cfg":
         d = args.client_dir
         if not os.path.isdir(d):
-            sys.exit(f"Папка не найдена: {d}\\n\\n" + hint_client_dirs(
+            sys.exit(f"Папка не найдена: {d}\n\n" + hint_client_dirs(
                 os.path.dirname(os.path.abspath(d)) or "."))
         if not os.path.isfile(os.path.join(d, "RustClient.exe")):
-            sys.exit(f"В папке нет RustClient.exe: {d}\\n\\n" + hint_client_dirs(d))
+            sys.exit(f"В папке нет RustClient.exe: {d}\n\n" + hint_client_dirs(d))
         what = inject_optimized_cfg(d)
         cfg_path = os.path.join(d, "cfg", "client.cfg")
         with open(cfg_path, "r", encoding="utf-8") as f:
