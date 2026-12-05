@@ -50,6 +50,8 @@
    ```
    python tools/make_update.py merge --full release_client-264/manifest.json --update out_update/update-manifest.json --tag client-264
    ```
+   (для НОВОГО релиза база — его свежий manifest.json; для ретро-патча в СУЩЕСТВУЮЩИЙ
+   релиз базой должен быть актуальный `client-manifest.json` из корня репо — см. ниже.)
 5. В `servers.json` подними `clientVersion` до `264` (workflow делает это сам).
 
 Как это работает у игрока: лаунчер видит новую версию в servers.json → показывает
@@ -64,19 +66,37 @@ SHA-256), распаковывает поверх папки клиента, у�
 
 Ручные установки без метки версии лаунчер считает версией **263**, поэтому патч
 собирается с `--from-version 263` — подойдёт и старым лаунчерным установкам,
-и «ручным»:
+и «ручным».
+
+Файл `tools/make_update.py` лежит в репозитории: если запускаешь НЕ из клона репо,
+сначала скачай его в свою текущую папку (ошибка «No such file or directory» = файла
+нет рядом):
+```
+curl -o make_update.py https://raw.githubusercontent.com/WISE321/rust263-files/main/tools/make_update.py
+```
 
 ```
-python tools/make_update.py diff --old-dir "D:\rust\Rust263_old" --new-dir "D:\rust\Rust263_new" --version 263.1 --from-version 263 --tag client-263 --out-dir out_update
+python make_update.py diff --old-dir "D:\rust\Rust263_old" --new-dir "D:\rust\Rust263_new" --version 263.1 --from-version 263 --tag client-263
 gh release upload client-263 "out_update/update_263_to_263.1.zip" --clobber -R WISE321/rust263-files
-:: если папки release_client-263 с manifest.json уже нет — скачай её из релиза:
-gh release download client-263 -p manifest.json -D release_client-263 -R WISE321/rust263-files
-python tools/make_update.py merge --full release_client-263/manifest.json --update out_update/update-manifest.json --tag client-263 --out client-manifest.json
+:: если патч больше 1.9 ГБ — инструмент нарежет его на части .zip.001, .zip.002…:
+:: залить НУЖНО ВСЕ части (перечисли их в команде явно через пробел)
+```
+
+Влить патч в манифест — базой берём АКТУАЛЬНЫЙ `client-manifest.json` из корня репо,
+НЕ `manifest.json` из релиза client-263: тот asset остался от первой публикации
+(версия 263, без ссылок на части) — слияние с ним «уезжает» версией назад, и
+уведомление об обновлении глохнет. (Новый merge в make_update.py сам подхватит
+версию из update-manifest.json и не даст влить «обновление в себя же», но база по
+частям и хешам всё равно обязана быть свежей.)
+```
+curl -o base-manifest.json https://raw.githubusercontent.com/WISE321/rust263-files/main/client-manifest.json
+python make_update.py merge --full base-manifest.json --update out_update/update-manifest.json --tag client-263 --out client-manifest.json
 ```
 
 полученный `client-manifest.json` — в корень репо (или попроси ассистента:
-«запуши client-manifest.json с патчем 263 → 263.1»). Папки: `Rust263_old` —
-СТАРАЯ опубликованная сборка, `Rust263_new` — новая (с оптимизацией).
+«запуши client-manifest.json с патчем 263 → 263.1» — можно сразу прислать ему файл
+`out_update/update-manifest.json`, слияние и пуш он сделает сам). Папки:
+`Rust263_old` — СТАРАЯ опубликованная сборка, `Rust263_new` — новая (с оптимизацией).
 Важно: части патча заливаются в ТЕКУЩИЙ релиз `client-263`, версия в
 servers.json (263.1) не меняется — менять её не нужно, уведомление игрокам
 уже раздаётся. Без старой папки патч собрать нельзя — сравнивать не с чем;
