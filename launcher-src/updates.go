@@ -709,7 +709,9 @@ func browseFolder(owner win.HWND, title string) (string, bool) {
 // клиент (cfg/client.cfg, генерирует tools/gen_client_cfg.py из конфига
 // современного Rust) и меняется в НАСТРОЙКАХ САМОЙ ИГРЫ или консоли F1.
 // Лаунчер cfg/client.cfg больше не пишет и не перезаписывает — единственный
-// хозяин настроек сам клиент и игрок.
+// хозяин настроек сам клиент и игрок. Исключение — кнопка «Расширенные
+// настройки»: там собраны convars, которых в меню игры вообще нет
+// (см. clientcfg.go), они пишутся в тот же cfg сразу, в реальном времени.
 func (a *App) openSettings() {
 	var dlg *walk.Dialog
 	var leDir *walk.LineEdit
@@ -743,16 +745,27 @@ func (a *App) openSettings() {
 				},
 			},
 			dec.VSpacer{Size: 8},
-			dec.CheckBox{AssignTo: &cbPrio, Text: "Запускать игру с высоким приоритетом", Checked: a.settings.PriorityHigh},
-			dec.Label{Text: "Помогает, когда фоном открыты браузер или Discord — ОС реже отнимает время у игры.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Composite{
+				Background: dB(walk.RGB(0xF0, 0xEE, 0xEA)),
+				Layout:     dec.VBox{Margins: dec.Margins{Left: 8, Right: 8, Top: 6, Bottom: 6}, Spacing: 4},
+				Children: []dec.Widget{
+					dec.CheckBox{AssignTo: &cbPrio, Text: "Запускать игру с высоким приоритетом", Checked: a.settings.PriorityHigh},
+					dec.Label{Text: "Помогает, когда фоном открыты браузер или Discord — ОС реже отнимает время у игры.", TextColor: walk.RGB(0x55, 0x52, 0x4E), Font: fontSubtitle},
+					dec.CheckBox{AssignTo: &cbGPU, Text: "Запускать игру на производительном GPU (ноутбуки с двумя видеокартами)",
+						Checked: gpuPrefActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
+					dec.CheckBox{AssignTo: &cbFSO, Text: "Отключить «оптимизации полного экрана» Windows (стабильнее FPS)",
+						Checked: fsoActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
+				},
+			},
 			dec.VSpacer{Size: 8},
-			dec.CheckBox{AssignTo: &cbGPU, Text: "Запускать игру на производительном GPU (ноутбуки с двумя видеокартами)",
-				Checked: gpuPrefActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
-			dec.CheckBox{AssignTo: &cbFSO, Text: "Отключить «оптимизации полного экрана» Windows (стабильнее FPS)",
-				Checked: fsoActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
+			dec.PushButton{Text: "Расширенные настройки — то, чего НЕТ в игре (отсечение, кэш теней, инстансинг)…", OnClicked: func() {
+				a.openAdvancedSettings(filepath.Dir(exePath()))
+			}},
+			dec.Label{Text: "Отсечение объектов и игроков, кэш теней, обломки, инстансинг, Reflex, буфер памяти — 46 параметров,", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "которых нет в меню игры. Каждое изменение сразу пишется в cfg\\client.cfg и применяется при следующем запуске.", TextColor: colTextDim, Font: fontSubtitle},
 			dec.VSpacer{StretchFactor: 1},
 			dec.Label{Text: "Графика настраивается в САМОЙ ИГРЕ: ESC → НАСТРОЙКИ (Графика/Объекты/Эффекты/Экран)", TextColor: colTextDim, Font: fontSubtitle},
-			dec.Label{Text: "или в консоли F1. Оптимизация уже вшита в клиент (cfg\\client.cfg) — лаунчер её не трогает.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "или в консоли F1 — лаунчер эти настройки не дублирует: только то, чего в игре нет.", TextColor: colTextDim, Font: fontSubtitle},
 			dec.VSpacer{Size: 6},
 			dec.Label{Text: "Фиксы пишутся только в реестр текущего пользователя (без прав администратора);", TextColor: colTextDim, Font: fontSubtitle},
 			dec.Label{Text: "снял галочку — сохранил — всё вернулось как было. Применяются при сохранении.", TextColor: colTextDim, Font: fontSubtitle},
