@@ -75,8 +75,16 @@ var gfxSettings = []gfxSetting{
 		low: "25", medium: "50", high: "100", opts: numOpts("0", "25", "50", "75", "100")},
 	{id: "grass.quality", cvars: []string{"grass.quality"}, label: "Плотность травы", page: 1,
 		low: "0", medium: "50", high: "100", opts: numOpts("0", "25", "50", "75", "100")},
-	{id: "grass.displacement", cvars: []string{"grass.displacement"}, label: "Деформация травы", page: 1,
+	{id: "grass.displacement", cvars: []string{"grass.displacement", "grass.disp_trample"}, label: "Деформация травы", page: 1,
+		low: "false", medium: "true", high: "true", opts: boolOpts()}, {id: "terrain.pvt", cvars: []string{"terrain.pvt"}, label: "Вирт. текстуры рельефа", page: 1,
 		low: "false", medium: "true", high: "true", opts: boolOpts()},
+	{id: "graphics.occlusionculling", cvars: []string{"graphics.occlusionculling"}, label: "Отсечение невидимого", page: 1,
+		low: "true", medium: "true", high: "true", opts: boolOpts()},
+	// terrain.pvt: виртуальные текстуры рельефа. На слабых видеокартах и при
+	// нехватке видеопамяти вызывают «мыло» и подгрузку текстур со статтерами —
+	// в пресете «Низкая» выключаются (частое лекарство из гайдов против фризов).
+	// graphics.occlusionculling: отсечение невидимой геометрии — включено =
+	// выше FPS; OFF нужен лишь тем, кто ловит «невидимых» игроков за укрытиями.
 	{id: "decor.quality", cvars: []string{"decor.quality"}, label: "Качество декора", page: 1,
 		low: "0", medium: "50", high: "100", opts: numOpts("0", "25", "50", "75", "100")},
 	{id: "particle.quality", cvars: []string{"particle.quality"}, label: "Качество частиц", page: 1,
@@ -93,7 +101,11 @@ var gfxSettings = []gfxSetting{
 	{id: "graphics.shaderlod", cvars: []string{"graphics.shaderlod"}, label: "Уровень шейдеров", page: 1,
 		low: "200", medium: "400", high: "600", opts: numOpts("100", "200", "300", "400", "600")},
 	{id: "graphics.renderscale", cvars: []string{"graphics.renderscale"}, label: "Масштаб рендера", page: 1,
+		low: "0.75", medium: "1", high: "1",
 		opts: []gfxOption{{"0.5 — быстро, мыльно", "0.5"}, {"0.6", "0.6"}, {"0.75", "0.75"}, {"0.85", "0.85"}, {"1.0 — родной", "1"}}},
+	// grass.distance / grass.disp_distance: дальность прорисовки травы —
+	// второе имя для старых сборок клиента (клиент молча игнорирует
+	// неизвестное ему имя, поэтому пишем оба).
 
 	// ---------- страница «Тени и эффекты»
 	{id: "graphics.shadowquality", cvars: []string{"graphics.shadowquality"}, label: "Качество теней", page: 2,
@@ -124,7 +136,9 @@ var gfxSettings = []gfxSetting{
 		low: "false", medium: "false", high: "false", opts: boolOpts()},
 	{id: "graphics.parallax", cvars: []string{"graphics.parallax"}, label: "Параллакс-текстуры", page: 2,
 		low: "0", medium: "1", high: "2", opts: numOpts("0", "1", "2")},
-	{id: "effects.maxgibs", cvars: []string{"effects.maxgibs"}, label: "Обломки (макс.)", page: 2,
+	{id: "graphics.clouds", cvars: []string{"graphics.clouds"}, label: "Облака", page: 2,
+		low: "false", medium: "false", high: "true", opts: boolOpts()},
+	{id: "effects.maxgibs", cvars: []string{"effects.maxgibs", "graphics.maxgibs"}, label: "Обломки (макс.)", page: 2,
 		low: "0", medium: "100", high: "1000",
 		opts: []gfxOption{{"0 — выключить", "0"}, {"100", "100"}, {"500", "500"}, {"1000", "1000"}, {"2000", "2000"}}},
 
@@ -160,7 +174,12 @@ var gfxSettings = []gfxSetting{
 	{id: "reflection.planarreflections", cvars: []string{"reflection.planarreflections"}, label: "", low: "false", medium: "false", high: "false"},
 	{id: "graphicssettings.softparticles", cvars: []string{"graphicssettings.softparticles"}, label: "", low: "false", medium: "true", high: "true"},
 	{id: "graphicssettings.particleraycastbudget", cvars: []string{"graphicssettings.particleraycastbudget"}, label: "", low: "256", medium: "1024", high: "1024"},
-	{id: "grass.distance", cvars: []string{"grass.distance"}, label: "", low: "0", medium: "80", high: "100"},
+	{id: "grass.distance", cvars: []string{"grass.distance", "grass.disp_distance"}, label: "", low: "0", medium: "80", high: "100"},
+	{id: "player.eye_blinking", cvars: []string{"player.eye_blinking"}, label: "", low: "false", medium: "true", high: "true"},
+	{id: "player.eye_movement", cvars: []string{"player.eye_movement"}, label: "", low: "false", medium: "true", high: "true"},
+	// player.eye_blinking / player.eye_movement: анимация глаз (моргание,
+	// движение зрачков) — чистый расход процессора на слабых ПК, в пресете
+	// «Низкая» отключается (стандартный пункт из гайдов по FPS).
 	{id: "graphics.maxqueuedframes", cvars: []string{"graphics.maxqueuedframes"}, label: "", low: "1", medium: "1", high: "1"},
 	{id: "legs.enablelegs", cvars: []string{"legs.enablelegs"}, label: "", low: "false", medium: "true", high: "true"},
 	{id: "player.footik", cvars: []string{"player.footik"}, label: "", low: "false", medium: "true", high: "true"},
