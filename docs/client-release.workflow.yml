@@ -62,6 +62,12 @@ jobs:
           base = f"https://github.com/WISE321/rust263-files/releases/download/{tag}/"
           for p in m.get("parts", []):
               p["url"] = base + p["file"]
+          # секция «update» (патч-пакет, tools/make_update.py): качаем только
+          # изменения, а не ~22 ГБ полной сборки
+          u = m.get("update")
+          if u:
+              for p in u.get("parts", []):
+                  p["url"] = base + p["file"]
           m["updated"] = datetime.date.today().isoformat()
           m.pop("note", None)
           json.dump(m, open("client-manifest.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
