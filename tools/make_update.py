@@ -24,8 +24,15 @@ make_update.py — инкрементальные обновления клие�
        update-manifest.json       — секция «update» для client-manifest.json
        changed-files.txt          — что вошло в патч / что удалится
        README-ЗАЛИВКА.txt         — шпаргалка по публикации
+     Если в --new-dir нет cfg/client.cfg, туда сам кладётся оптимизация
+     (tools/client-optimization/client.cfg, --no-inject-cfg отключает).
 
-  2) merge --push — влить секцию «update» в манифест, закоммитить
+  2) apply-cfg — вшить оптимизацию (cfg/client.cfg из пресетов gfx.go) в папку
+     клиента ПЕРЕД сборкой новой полной сборки (rar пакуй уже после этого;
+     режим diff вшивает cfg в патч сам, отдельно запускать не нужно):
+       python make_update.py apply-cfg --client-dir "D:\\rust\\Rust263_new"
+
+  3) merge --push — влить секцию «update» в манифест, закоммитить
      манифест в корень репозитория и поднять clientVersion в servers.json:
        python make_update.py merge --full client-manifest.json --update out_update/update-manifest.json --tag client-263 --push
      Для ретро-патча в существующий релиз --full — актуальный
@@ -64,6 +71,14 @@ DEFAULT_EXCLUDES = [
     "Rust263_parts/*",
     "Rust263_update.download",
 ]
+
+# Оптимизация, вшиваемая в САМ КЛИЕНТ (генерируется tools/gen_client_cfg.py
+# из пресетов gfx.go): именно этот файл кладётся в патч и в apply-cfg, чтобы
+# настройки жили не только в лаунчере, но и в самой папке игры.
+OPT_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "client-optimization", "client.cfg")
+OPT_CFG_URL = (f"https://raw.githubusercontent.com/{REPO}/main/"
+               f"tools/client-optimization/client.cfg")
 
 
 def human(n: int) -> str:
@@ -124,6 +139,42 @@ def read_version_marker(client_dir: str) -> str:
     except OSError:
         pass
     return ""
+
+
+def optimized_cfg_text() -> str:
+    """Текст cfg/client.cfg, вшиваемого в клиента. Файл лежит рядом со
+    скриптом (tools/client-optimization/client.cfg); если make_update.py
+    запускали скачанным отдельно (curl -o make_update.py) — скачиваем из
+    репозитория."""
+    if os.path.isfile(OPT_CFG):
+        with open(OPT_CFG, "r", encoding="utf-8") as f:
+            return f.read()
+    import urllib.request
+    print("Файл оптимизации рядом со скриптом не найден — скачиваю из репозитория…")
+    with urllib.request.urlopen(OPT_CFG_URL, timeout=20) as r:
+        return r.read().decode("utf-8")
+
+
+def inject_optimized_cfg(client_dir: str) -> str:
+    """Вшить cfg/client.cfg в папку клиента. Вернётся 'exists', если файл уже
+    совпадает с генерированным; существующий чужой файл бэкапится в .bak
+    (результат 'backup'), свежезаписанный — 'written'."""
+    import shutil
+
+    cfg_path = os.path.join(client_dir, "cfg", "client.cfg")
+    text = optimized_cfg_text()
+    backed = False
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+            same = f.read() == text
+        if same:
+            return "exists"
+        shutil.copyfile(cfg_path, cfg_path + ".bak")
+        backed = True
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return "backup" if backed else "written"
 
 
 def drive_roots():
@@ -196,7 +247,7 @@ def hint_client_dirs(old_dir: str) -> str:
     return "Папки клиента, найденные " + where + ":\n" + lines + more
 
 
-def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes):
+def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes, inject_cfg=True):
     patterns = DEFAULT_EXCLUDES + list(extra_excludes)
     if not os.path.isdir(old_dir):
         sys.exit(
@@ -247,6 +298,18 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
                 f"В {label} папке нет RustClient.exe: {d}\n"
                 f"Это не папка клиента (архив? чужая папка?).{hint}"
             )
+
+    # Оптимизация вшивается в САМ КЛИЕНТ: если в новой папке нет cfg/client.cfg,
+    # кладём генерированный (tools/gen_client_cfg.py из пресетов gfx.go) — cfg
+    # попадёт в патч, и игроки получат настройки без переустановки клиента.
+    if inject_cfg:
+        what = inject_optimized_cfg(new_dir)
+        if what == "exists":
+            print("cfg/client.cfg в новой папке уже актуален — оставляю как есть.")
+        elif what == "backup":
+            print("В новую папку положён cfg/client.cfg (прежде бывший сохранён как client.cfg.bak) — он войдёт в патч.")
+        else:
+            print("В новую папку положён cfg/client.cfg (оптимизация из tools/client-optimization) — он войдёт в патч.")
 
     print(f"Старая папка: {old_dir}")
     print(f"Новая папка:  {new_dir}")
@@ -610,6 +673,13 @@ def main():
     p1.add_argument("--part-size", type=int, default=DEFAULT_PART_MB, help="размер части в МБ (по умолчанию 1900)")
     p1.add_argument("--tag", default=None, help="тег релиза (напр. client-263) — сразу проставить URL-ы")
     p1.add_argument("--exclude", action="append", default=[], help="доп. маска исключения (можно несколько раз)")
+    p1.add_argument("--no-inject-cfg", action="store_true",
+                    help="не вшивать cfg/client.cfg (оптимизацию) в новую папку")
+
+    p3 = sub.add_parser("apply-cfg",
+                        help="вшить cfg/client.cfg (оптимизацию) в папку клиента "
+                             "перед сборкой новой полной сборки")
+    p3.add_argument("--client-dir", required=True, help="папка клиента (с RustClient.exe)")
 
     p2 = sub.add_parser("merge", help="влить секцию update в манифест полной сборки")
     p2.add_argument("--full", required=True,
@@ -632,7 +702,29 @@ def main():
                   "(или они проставятся сами в режиме merge).")
         from_version = args.from_version or read_version_marker(args.old_dir) or "263"
         build_patch(args.old_dir, args.new_dir, args.version, from_version,
-                    args.out_dir, args.part_size, args.tag, args.exclude)
+                    args.out_dir, args.part_size, args.tag, args.exclude,
+                    inject_cfg=not args.no_inject_cfg)
+    elif args.cmd == "apply-cfg":
+        d = args.client_dir
+        if not os.path.isdir(d):
+            sys.exit(f"Папка не найдена: {d}\n\n" + hint_client_dirs(
+                os.path.dirname(os.path.abspath(d)) or "."))
+        if not os.path.isfile(os.path.join(d, "RustClient.exe")):
+            sys.exit(f"В папке нет RustClient.exe: {d}\n\n" + hint_client_dirs(d))
+        what = inject_optimized_cfg(d)
+        cfg_path = os.path.join(d, "cfg", "client.cfg")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            n = sum(1 for line in f if line.strip())
+        if what == "exists":
+            print("cfg/client.cfg уже актуален — менять не нужно.")
+        elif what == "backup":
+            print(f"Готово: {cfg_path} ({n} convars) — прежний файл сохранён как client.cfg.bak.")
+        else:
+            print(f"Готово: {cfg_path} ({n} convars).")
+        print("Дальше:")
+        print("  — для ПАТЧА больше ничего не нужно: make_update.py diff вшьёт cfg сам;")
+        print("  — для ПОЛНОЙ сборки: пакуй rar уже из этой папки (оптимизация внутри),")
+        print("    затем pack_client.py pack и релиз client-* (см. docs/DEPLOY.md, п.1).")
     else:
         merge_manifests(args.full, args.update, args.tag, args.out, args.push)
 
