@@ -363,9 +363,13 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
   2. Влей патч в манифест и закоммить его в корень репозитория:
        curl -o client-manifest.json https://raw.githubusercontent.com/{REPO}/main/client-manifest.json
        python make_update.py merge --full client-manifest.json --update "{out_dir}/update-manifest.json" --tag {rel_tag} --push
-     (--push закоммитит client-manifest.json сам; нужен `gh auth login` или GH_TOKEN.
-      Без --push: закинь готовый client-manifest.json в корень репо руками или попроси ассистента.)
-  3. servers.json: clientVersion должен быть "{version}" (сейчас так и есть — менять не надо).
+     (--push закоммитит client-manifest.json И поднимет clientVersion в servers.json до
+      {version}; нужен `gh auth login` или GH_TOKEN. Без --push: закинь готовый
+      client-manifest.json в корень репо и подними clientVersion в servers.json руками
+      или попроси ассистента.)
+  3. servers.json: clientVersion станет "{version}" — merge --push делает это сам.
+     Без --push поменяй clientVersion в servers.json руками: пока там стоит старая
+     метка, лаунчер молчит и уведомление об обновлении («патч») не приходит никому.
 
 После публикации игроки с установленной версией {from_version} при запуске
 лаунчера получат «Доступна новая версия клиента» с размером ПАТЧА
@@ -399,33 +403,54 @@ def gh_token() -> str:
     return ""
 
 
-def push_manifest(path: str, commit_msg: str):
-    """Закоммитить client-manifest.json в корень репозитория (Contents API)."""
-    import base64
-    import urllib.error
-    import urllib.request
-
-    tok = gh_token()
-    if not tok:
-        sys.exit("Не нашёл токен для --push: выполни `gh auth login` или задай переменную GH_TOKEN.")
-    api = f"https://api.github.com/repos/{REPO}/contents/client-manifest.json"
+def gh_headers() -> dict:
+    """Заголовки для Contents API (токен из gh_token; без него — аноним:
+    публичный репозиторий читается, запись потребует токен и падёт с
+    понятной ошибкой в вызывающей функции)."""
     hdr = {
-        "Authorization": f"Bearer {tok}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "make_update.py",
     }
-    branch = "main"
-    # текущий sha файла (обязателен при обновлении существующего)
-    sha = None
+    tok = gh_token()
+    if tok:
+        hdr["Authorization"] = f"Bearer {tok}"
+    return hdr
+
+
+def repo_file_get(path: str):
+    """(sha, содержимое-байты) файла в корне репозитория, branch main."""
+    import base64
+    import urllib.request
+
+    api = f"https://api.github.com/repos/{REPO}/contents/{path}"
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{api}?ref={branch}", headers=hdr), timeout=30) as r:
-            sha = json.load(r).get("sha")
+        with urllib.request.urlopen(
+                urllib.request.Request(f"{api}?ref=main", headers=gh_headers()), timeout=30) as r:
+            data = json.load(r)
     except Exception as e:
-        sys.exit(f"Не удалось получить текущий client-manifest.json из репозитория: {e}")
-    with open(path, "rb") as f:
-        content = base64.b64encode(f.read()).decode("ascii")
-    body = {"message": commit_msg, "content": content, "branch": branch}
+        sys.exit(f"Не удалось получить {path} из репозитория: {e}")
+    sha = data.get("sha")
+    try:
+        content = base64.b64decode(data.get("content") or "")
+    except Exception as e:
+        sys.exit(f"Не удалось разобрать содержимое {path}: {e}")
+    return sha, content
+
+
+def repo_file_put(path: str, sha, content: bytes, commit_msg: str) -> str:
+    """Закоммитить файл в корень репозитория (Contents API). Возвращает SHA коммита."""
+    import base64
+    import urllib.error
+    import urllib.request
+
+    api = f"https://api.github.com/repos/{REPO}/contents/{path}"
+    hdr = gh_headers()
+    body = {
+        "message": commit_msg,
+        "content": base64.b64encode(content).decode("ascii"),
+        "branch": "main",
+    }
     if sha:
         body["sha"] = sha
     req = urllib.request.Request(api, data=json.dumps(body).encode("utf-8"), headers=hdr, method="PUT")
@@ -434,12 +459,52 @@ def push_manifest(path: str, commit_msg: str):
             res = json.load(r)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:400]
-        sys.exit(f"GitHub отклонил запись манифеста ({e.code}): {detail}")
+        sys.exit(f"GitHub отклонил запись {path} ({e.code}): {detail}")
     except Exception as e:
-        sys.exit(f"Не удалось записать client-manifest.json: {e}")
-    commit_sha = (res.get("commit") or {}).get("sha", "")[:10]
+        sys.exit(f"Не удалось записать {path}: {e}")
+    return (res.get("commit") or {}).get("sha", "")
+
+
+def push_manifest(path: str, commit_msg: str):
+    """Закоммитить client-manifest.json в корень репозитория (Contents API)."""
+    tok = gh_token()
+    if not tok:
+        sys.exit("Не нашёл токен для --push: выполни `gh auth login` или задай переменную GH_TOKEN.")
+    # текущий sha файла (обязателен при обновлении существующего)
+    sha, _ = repo_file_get("client-manifest.json")
+    with open(path, "rb") as f:
+        content = f.read()
+    commit_sha = repo_file_put("client-manifest.json", sha, content, commit_msg)[:10]
     print(f"client-manifest.json закоммичен в репозиторий (main, {commit_sha}).")
-    print("Через 1–2 минуты лаунчеры игроков увидят обновление (CDN raw-ссылки кэширует до ~5 минут).")
+    print("Через 1–2 минуты лаунчеры игроков увидят секцию update (CDN raw-ссылки кэширует до ~5 минут).")
+
+
+def push_servers_json(version: str, patch_from: str):
+    """Поднять clientVersion в servers.json до version и закоммитить.
+
+    Уведомление об обновлении лаунчер показывает ТОЛЬКО когда clientVersion из
+    servers.json отличается от метки в client_version.txt игрока. Забытый
+    servers.json — самая частая причина «патч не пришёл»: манифест с секцией
+    update лежит в репо, а игрокам ничего не предлагается, потому что версии
+    совпадают. Поэтому merge --push делает этот шаг сам.
+    """
+    tok = gh_token()
+    if not tok:
+        sys.exit("Не нашёл токен для обновления servers.json: выполни `gh auth login` или задай переменную GH_TOKEN.")
+    sha, raw = repo_file_get("servers.json")
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        sys.exit(f"servers.json в репозитории не читается как JSON: {e}")
+    old = str(cfg.get("clientVersion") or "")
+    if old == version:
+        print(f"servers.json: clientVersion уже {version} — менять не нужно.")
+        return
+    cfg["clientVersion"] = version
+    content = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    commit_msg = f"servers.json: clientVersion {old or '—'} -> {version} (патч {patch_from} -> {version})"
+    commit_sha = repo_file_put("servers.json", sha, content, commit_msg)[:10]
+    print(f"servers.json закоммичен: clientVersion {old or '—'} -> {version} (main, {commit_sha}).")
 
 
 def merge_manifests(full_path, update_path, tag, out_path, push=False):
@@ -486,9 +551,15 @@ def merge_manifests(full_path, update_path, tag, out_path, push=False):
               f"(gh release upload {tag} ... --clobber), иначе у игроков будет 404.")
     if push:
         push_manifest(out_path, f"client-manifest: патч {upd.get('from')} -> {m.get('version')}")
+        # манифест без поднятой метки в servers.json — «тихий» патч: секция
+        # update лежит в репо, но лаунчер уведомление не показывает (версии
+        # совпадают). Поднимаем clientVersion тем же запуском.
+        push_servers_json(m.get("version"), upd.get("from"))
+        print("Патч опубликован полностью: манифест + servers.json.")
     else:
-        print("Закинь этот файл в корень репозитория (или попроси ассистента), "
-              "и проверь servers.json: clientVersion = \"%s\"." % m.get("version"))
+        print("Закинь этот файл в корень репозитория (или попроси ассистента),")
+        print(f"И ОБЯЗАТЕЛЬНО подними в servers.json clientVersion до \"{m.get('version')}\":")
+        print("пока там старая метка, лаунчер молчит — уведомление об обновлении не придёт никому.")
 
 
 def main():
@@ -515,8 +586,8 @@ def main():
     p2.add_argument("--tag", default=None, help="тег релиза для проставления URL-ов")
     p2.add_argument("--out", default="client-manifest.json", help="куда писать (по умолчанию client-manifest.json)")
     p2.add_argument("--push", action="store_true",
-                    help="сразу закоммитить client-manifest.json в корень репозитория "
-                         "(нужен `gh auth login` или переменная GH_TOKEN)")
+                    help="сразу закоммитить client-manifest.json в корень репозитория и поднять "
+                         "clientVersion в servers.json (нужен `gh auth login` или переменная GH_TOKEN)")
 
     args = ap.parse_args()
     if args.cmd == "diff":
