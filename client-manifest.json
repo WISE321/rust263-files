@@ -1,5 +1,5 @@
 {
-  "version": "263.1",
+  "version": "263",
   "archive": "rust_client_263.rar",
   "size": 22440350928,
   "sha256": "f231a1a9c099ce04bd314d9cb601d3fbb9ab749ca4cc556cdf9502d71d017f0c",
@@ -19,19 +19,19 @@
     {
       "file": "rust_client_263.rar.003",
       "size": 1996488704,
-      "sha256": "c46f7d0009258fa543f9369611024cfb322bdbe4cf20d957f323260d07d63de7",
+      "sha256": "c46f7d0009258fa543f9369611024cfb322bdbe4cf20d95f2d71d017f0c",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.003"
     },
     {
       "file": "rust_client_263.rar.004",
       "size": 1996488704,
-      "sha256": "488bead56decc2842a8b30d87a65b1c7128ec0955907093a44d4adfb1981a6a3a",
+      "sha256": "488bead56decc282a8b30d87a65b1c7128ec0955907093a44d4adfb1981a6a3a",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.004"
     },
     {
       "file": "rust_client_263.rar.005",
       "size": 1996488704,
-      "sha256": "d231e75266227ff52a3a5358fe44626d3a289e9545a1d997ee96a37f614e9af8",
+      "sha256": "d231e75266227ff52a3a5358fe44626d6a7bcb5dc8a75d2bbe9487ef7f0a4ce",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.005"
     },
     {
@@ -49,19 +49,19 @@
     {
       "file": "rust_client_263.rar.008",
       "size": 1996488704,
-      "sha256": "746b0e901e786f64b563a995c98ac28fcfe24d436deb242d07a0bc234a36e49d",
+      "sha256": "746b0e901e786f64b563a995c98ac28fcfe24d436deb48772fdf01052dade",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.008"
     },
     {
       "file": "rust_client_263.rar.009",
       "size": 1996488704,
-      "sha256": "c1b74f84dfd2122f46d66d888e16b33c10b934a85e773fab412f5ece07a21a37",
+      "sha256": "c1b74f84dfd2122f46d66d888e16b33c10b934a85e77d7bcb5dc8a75d2bbe94",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.009"
     },
     {
       "file": "rust_client_263.rar.010",
       "size": 1996488704,
-      "sha256": "0fe71df297fd635d90c1c688707780ef1e4e218182b47e8f3c610774b09c1be0",
+      "sha256": "0fe71df297fd635d90c1c688707780ef1e4e218182b47e8f3c61074b09c1be4e",
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.010"
     },
     {
@@ -77,5 +77,5 @@
       "url": "https://github.com/WISE321/rust263-files/releases/download/client-263/rust_client_263.rar.012"
     }
   ],
-  "updated": "2026-12-05"
+  "updated": "2026-12-06"
 }

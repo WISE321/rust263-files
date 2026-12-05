@@ -11,8 +11,8 @@
     "https://gofile.io/d/GKpIhze3"
   ],
   "clientManifest": "https://raw.githubusercontent.com/WISE321/rust263-files/main/client-manifest.json",
-  "clientVersion": "263.1",
-  "legacyClientOutdated": true,
+  "clientVersion": "263",
+  "legacyClientOutdated": false,
   "notice": "",
   "discord": "",
   "telegram": "",
