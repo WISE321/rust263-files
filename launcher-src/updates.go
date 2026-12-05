@@ -223,12 +223,16 @@ func (a *App) syncVersions() {
 	lURL, lVer, lKey := a.launcherUpdateAvailable()
 	local, legacy := clientVersionInfo(a.resolveGameDir())
 	upd := lURL != "" && lVer != ""
-	// нужен ли апдейт КЛИЕНТА: (1) версия в servers.json отличается от
-	// установленной, ЛИБО (2) клиент стоит без метки версии (скачан вручную
-	// до появления лаунчера), а админ пометил такие установки устаревшими
-	// (legacyClientOutdated). Клиент вовсе не установлен (local == "") — не
-	// считаем это «обновлением»: его путь — вкладка ЗАГРУЗКИ, без попапов.
-	needClient := remote != "" && local != "" && (local != remote || (legacy && legacyOutdated))
+	// нужен ли апдейт КЛИЕНТА: (1) версия в servers.json НОВЕЕ установленной,
+	// ЛИБО (2) клиент стоит без метки версии (скачан вручную до появления
+	// лаунчера), а админ пометил такие установки устаревшими
+	// (legacyClientOutdated). Установленная метка НОВЕЕ серверной (метку
+	// откатили) — обновлением НЕ считается: звать игрока назад — перекачка
+	// тех же файлов (versionNewer). Клиент вовсе не установлен (local == "")
+	// — не считаем это «обновлением»: его путь — вкладка ЗАГРУЗКИ, без попапов.
+	needClient := remote != "" && local != "" &&
+		!versionNewer(local, remote) &&
+		(local != remote || (legacy && legacyOutdated))
 	// применим ли к этой установке патч «только изменения» (update.from ==
 	// локальной версии): чтобы уже в уведомлении честно назвать размер —
 	// мегабайты патча вместо ~22 ГБ полной сборки. Сеть — до Synchronize:
@@ -356,7 +360,8 @@ func (a *App) syncNews() {
 	// тот же критерий, что в syncVersions: версия отличается ЛИБО «ручная»
 	// установка (без метки) помечена в servers.json устаревшей
 	local, legacy := clientVersionInfo(a.resolveGameDir())
-	if cfg.ClientVersion != "" && local != "" && (local != cfg.ClientVersion || (legacy && cfg.LegacyClientOutdated)) {
+	if cfg.ClientVersion != "" && local != "" && !versionNewer(local, cfg.ClientVersion) &&
+		(local != cfg.ClientVersion || (legacy && cfg.LegacyClientOutdated)) {
 		if patch := a.clientPatchAvail(local, cfg.ClientVersion); patch.ok {
 			// патч применим: сразу говорим, что полные ~22 ГБ качать не придётся
 			b.WriteString(fmt.Sprintf("ВАЖНО: доступна новая версия клиента (%s). Обновление весит только %s — полная сборка не нужна. Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n",
@@ -410,7 +415,7 @@ func (a *App) syncNews() {
 //  1. метка версии в servers.json отличается от вшитой в exe — обычное
 //     обновление (с защитой от повтора: отмеченная launcher_version.txt не
 //     предлагается снова);
-//  2. метка совпадает с нашей, но exe на сервере ПЕРЕСОБРАН. Метка версии —
+//  2. метка совпала с нашей, но exe на сервере ПЕРЕСОБРАН. Метка версии —
 //     дата, поэтому хоть 100 обновлений за день носят одну метку: пересборку
 //     ловим по размеру файла на сервере (HEAD) — отличается от размера нашего
 //     exe = на сервере другая сборка. Именно так игрок получает обновление
