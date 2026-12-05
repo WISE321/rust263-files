@@ -219,8 +219,8 @@ func (a *App) syncVersions() {
 	a.mu.Lock()
 	remote := a.remote.ClientVersion
 	a.mu.Unlock()
-	lURL, lVer := a.launcherUpdateAvailable()
-	local := localVersion(a.settings.GameDir)
+	lURL, lVer, lKey := a.launcherUpdateAvailable()
+	local := localVersion(a.resolveGameDir())
 	upd := lURL != "" && lVer != ""
 	a.mw.Synchronize(func() {
 		if a.verLocal != nil {
@@ -260,16 +260,30 @@ func (a *App) syncVersions() {
 			// числе после отказа («Нет») в стартовом диалоге обновления
 			a.updateBar.SetVisible(upd)
 		}
-		// самообновление: один раз за сессию сразу предлагаем обновиться
+		// самообновление: один раз за сессию сразу предлагаем обновиться.
+		// Не всплываем, если: (а) игрок уже отказывался от ЭТОГО предложения
+		// (ключ версия|размер в launcher_declined.txt — следующая сборка
+		// спросит снова), (б) обновлялись меньше 10 минут назад — raw-CDN до
+		// 5 минут отдаёт старый размер exe, и лаунчер видел бы ложную
+		// «пересборку» и предлагал обновление по кругу.
 		if upd && atomic.CompareAndSwapInt32(&a.updateAsked, 0, 1) {
 			verLabel := lVer
 			if lVer == launcherBuild {
 				verLabel = "пересобранная сборка " + lVer
 			}
-			if walk.MsgBox(a.mw, "Обновление лаунчера",
-				"Доступна новая версия лаунчера ("+verLabel+").\nОбновить сейчас? Лаунчер сам скачает её и перезапустится.",
-				walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
-				go a.updateLauncher()
+			switch {
+			case lKey != "" && readLauncherDeclined() == lKey:
+				// уже отклонял это предложение — тихо; полоса и кнопка видны
+			case time.Since(lastLauncherUpdated()) < 10*time.Minute:
+				// только что обновлялись — ждём, пока CDN отдаст свежий размер
+			default:
+				if walk.MsgBox(a.mw, "Обновление лаунчера",
+					"Доступна новая версия лаунчера ("+verLabel+").\nОбновить сейчас? Лаунчер сам скачает её и перезапустится.",
+					walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+					go a.updateLauncher()
+				} else {
+					writeLauncherDeclined(lKey)
+				}
 			}
 		}
 	})
@@ -283,11 +297,11 @@ func (a *App) syncNews() {
 	a.mu.Unlock()
 
 	var b strings.Builder
-	if cfg.ClientVersion != "" && localVersion(a.settings.GameDir) != cfg.ClientVersion {
+	if cfg.ClientVersion != "" && localVersion(a.resolveGameDir()) != cfg.ClientVersion {
 		b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
 			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
 	}
-	if lURL, lVer := a.launcherUpdateAvailable(); lURL != "" {
+	if lURL, lVer, _ := a.launcherUpdateAvailable(); lURL != "" {
 		verLabel := lVer
 		if lVer == launcherBuild {
 			verLabel = "пересобранная сборка " + lVer
@@ -337,36 +351,39 @@ func (a *App) syncNews() {
 //     exe = на сервере другая сборка. Именно так игрок получает обновление
 //     сразу, и метка-дата больше никогда не «молча проглатывает» релиз
 //     (причина бага «обнова не приходит»).
-func (a *App) launcherUpdateAvailable() (url, want string) {
+func (a *App) launcherUpdateAvailable() (url, want, key string) {
 	a.mu.Lock()
 	url, want = a.remote.LauncherURL, a.remote.LauncherVersion
 	a.mu.Unlock()
 	if url == "" || want == "" {
-		return "", ""
+		return "", "", ""
 	}
 	if want != launcherBuild {
 		if seen := readLauncherSeen(); seen == want {
-			return "", "" // эту версию уже успешно ставили
+			return "", "", "" // эту версию уже успешно ставили
 		}
-		return url, want
+		return url, want, want
 	}
-	if remoteExeChanged(url) {
-		return url, want
+	// пересборка с той же меткой-датой: ловим по размеру exe на сервере.
+	// key = «версия|размер»: по нему игрок может один раз ответить «Нет»
+	// (launcher_declined.txt), и окно не всплывает до СЛЕДУЮЩЕЙ сборки.
+	if n, ok := remoteExeSize(url); ok {
+		return url, want, fmt.Sprintf("%s|%d", want, n)
 	}
-	return "", ""
+	return "", "", ""
 }
 
-// remoteExeChanged — размер exe по ссылке отличается от размера своего файла
-// (HEAD: прямая ссылка + зеркало jsDelivr). Ошибка сети/неизвестный размер —
-// false: молчим, не пугаем игрока ложным «есть обновление».
-func remoteExeChanged(url string) bool {
+// remoteExeSize — размер exe на сервере (HEAD: прямая ссылка + зеркало
+// jsDelivr). ok=false при ошибке сети/неизвестном размере: молчим, не пугаем
+// игрока ложным «есть обновление».
+func remoteExeSize(url string) (int64, bool) {
 	exe, err := os.Executable()
 	if err != nil {
-		return false
+		return 0, false
 	}
 	fi, err := os.Stat(exe)
 	if err != nil || fi.Size() <= 0 {
-		return false
+		return 0, false
 	}
 	candidates := []string{url}
 	if m := a2s.MirrorURL(url); m != "" {
@@ -389,10 +406,10 @@ func remoteExeChanged(url string) bool {
 		n := resp.ContentLength
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK && n > 0 {
-			return n != fi.Size()
+			return n, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // downloadToFile — GET в файл с колбэком прогресса (для самообновления).
@@ -447,7 +464,7 @@ func (a *App) updateLauncher() {
 	}
 	defer atomic.StoreInt32(&a.busy, 0)
 
-	url, want := a.launcherUpdateAvailable()
+	url, want, _ := a.launcherUpdateAvailable()
 	if url == "" {
 		a.syncStatus("Обновление не найдено — нажми «ОБНОВИТЬ» и попробуй снова.")
 		return
@@ -522,6 +539,7 @@ func (a *App) updateLauncher() {
 		_ = os.Remove(final)
 		if err2 := renameWithRetry(tmp, final); err2 == nil {
 			writeLauncherSeen(want)
+			writeLauncherUpdatedAt()
 			cmd := exec.Command(final)
 			cmd.Dir = dir
 			if serr := cmd.Start(); serr == nil {
@@ -542,6 +560,7 @@ func (a *App) updateLauncher() {
 	}
 	a.syncStatus("Обновление готово, перезапускаюсь…")
 	writeLauncherSeen(want)
+	writeLauncherUpdatedAt()
 	cmd := exec.Command(exe)
 	cmd.Dir = dir
 	if serr := cmd.Start(); serr != nil {
