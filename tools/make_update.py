@@ -126,6 +126,10 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
         sys.exit(f"Папка старого клиента не найдена: {old_dir}")
     if not os.path.isdir(new_dir):
         sys.exit(f"Папка нового клиента не найдена: {new_dir}")
+    if from_version == version:
+        sys.exit(f"--from-version ({from_version}) совпадает с --version ({version}): "
+                 f"патч «в себя же» бессмысленен — лаунчер такую секцию игнорирует. "
+                 f"Проверь аргументы.")
 
     print(f"Старая папка: {old_dir}")
     print(f"Новая папка:  {new_dir}")
@@ -274,6 +278,22 @@ def merge_manifests(full_path, update_path, tag, out_path):
         for p in upd.get("parts", []):
             p["url"] = base + p["file"]
 
+    # Версию берём из секции update (режим diff пишет её для НОВОЙ сборки):
+    # базовый манифест может оказаться старым — например, asset manifest.json
+    # в релизе client-263 остался от версии 263, когда актуальной уже 263.1.
+    # Слияние с таким «уезжает» версией назад: лаунчер сравнит установленную
+    # версию с 263, решит «обновления нет», и уведомление с патчем не увидит
+    # никто. Поэтому update.version — авторитет.
+    upd_version = upd.get("version") or m.get("version")
+    if m.get("version") != upd_version:
+        print(f"  внимание: версия базового манифеста ({m.get('version')}) не совпадает "
+              f"с версией патча ({upd_version}) — беру версию патча: {upd_version}")
+        m["version"] = upd_version
+    if upd.get("from") == m.get("version"):
+        sys.exit(f"Секция update обновляет версию {upd.get('from')} в неё же "
+                 f"({m.get('version')}) — лаунчер такую секцию игнорирует («обновление "
+                 f"в себя же»). Проверь --from-version/--version.")
+
     upd.pop("version", None)  # версия задаётся верхним полем манифеста
     m["update"] = upd
     m["updated"] = datetime.date.today().isoformat()
@@ -304,7 +324,10 @@ def main():
     p1.add_argument("--exclude", action="append", default=[], help="доп. маска исключения (можно несколько раз)")
 
     p2 = sub.add_parser("merge", help="влить секцию update в манифест полной сборки")
-    p2.add_argument("--full", required=True, help="manifest.json полной сборки (из релиза/папки release_client-*)")
+    p2.add_argument("--full", required=True,
+                    help="манифест полной сборки: для ретро-патча в существующий релиз — "
+                         "актуальный client-manifest.json из корня репо, для нового релиза — "
+                         "manifest.json из release_client-*")
     p2.add_argument("--update", required=True, help="update-manifest.json из режима diff")
     p2.add_argument("--tag", default=None, help="тег релиза для проставления URL-ов")
     p2.add_argument("--out", default="client-manifest.json", help="куда писать (по умолчанию client-manifest.json)")
