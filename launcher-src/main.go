@@ -371,6 +371,52 @@ func writeLauncherSeen(ver string) {
 	_ = os.WriteFile(launcherSeenPath(), []byte(ver), 0o644)
 }
 
+// launcherDeclinedPath — ключ последнего ОТКЛОНЁННОГО предложения обновления
+// («версия|размер exe»): чтобы окно «обновить лаунчер?» не всплывало при
+// каждом запуске после «Нет». Полоса обновления и кнопка остаются на месте —
+// обновиться вручную можно в любой момент; новая сборка (другая метка или
+// размер) предложит себя снова.
+func launcherDeclinedPath() string { return filepath.Join(appDir(), "launcher_declined.txt") }
+
+func readLauncherDeclined() string {
+	data, err := os.ReadFile(launcherDeclinedPath())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func writeLauncherDeclined(key string) {
+	if key == "" {
+		return
+	}
+	_ = os.MkdirAll(appDir(), 0o755)
+	_ = os.WriteFile(launcherDeclinedPath(), []byte(key), 0o644)
+}
+
+// launcherUpdatedAtPath — время последнего успешного самообновления. После
+// замены exe raw-CDN GitHub до ~5 минут может отдавать СТАРЫЙ размер файла:
+// без паузы лаунчер видел бы ложную «пересборку» и предлагал обновление
+// по кругу. Окно подавления (10 минут) заведомо шире кэша CDN.
+func launcherUpdatedAtPath() string { return filepath.Join(appDir(), "launcher_updated_at.txt") }
+
+func lastLauncherUpdated() time.Time {
+	data, err := os.ReadFile(launcherUpdatedAtPath())
+	if err != nil {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data)))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func writeLauncherUpdatedAt() {
+	_ = os.MkdirAll(appDir(), 0o755)
+	_ = os.WriteFile(launcherUpdatedAtPath(), []byte(time.Now().Format(time.RFC3339)), 0o644)
+}
+
 // versionFilePath — метка версии клиента, лаунчер записывает её после
 // успешной распаковки и сверяет с clientVersion из servers.json.
 func versionFilePath(dir string) string { return filepath.Join(dir, "client_version.txt") }
@@ -391,6 +437,68 @@ func localVersion(dir string) string {
 		return legacyClientVersion // клиент стоит, метки нет — считаем 263
 	}
 	return ""
+}
+
+// resolveGameDir — папка, в которой реально лежит RustClient.exe. Те, кто
+// скачал клиент вручную (до появления лаунчера), часто оставляют дефолтный
+// C:\Rust263 или указывают папку НАД клиентом, а распаковали архив в
+// подпапку: поиск находит RustClient.exe на два уровня ниже и сам поправляет
+// GameDir в settings.json — вручную ничего указывать не нужно.
+func (a *App) resolveGameDir() string {
+	dir := a.settings.GameDir
+	if dir == "" {
+		dir = `C:\Rust263`
+	}
+	if _, err := os.Stat(filepath.Join(dir, "RustClient.exe")); err == nil {
+		return dir
+	}
+	// ищем рядом с указанной папкой и рядом с самим лаунчером
+	roots := []string{dir}
+	if exe, err := os.Executable(); err == nil {
+		if ld := filepath.Dir(exe); ld != dir {
+			roots = append(roots, ld)
+		}
+	}
+	for _, root := range roots {
+		if found, _ := findClientDir(root, 2, 0); found != "" {
+			a.settings.GameDir = found
+			_ = saveSettings(a.settings)
+			return found
+		}
+	}
+	return dir
+}
+
+// findClientDir — RustClient.exe в подпапках root на глубине depth.
+// scanned ограничивает объём обхода (рядом с корнем диска не зависаем).
+func findClientDir(root string, depth, scanned int) (string, int) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", scanned
+	}
+	scanned++
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, filepath.Join(root, e.Name()))
+		}
+	}
+	for _, p := range dirs {
+		if _, err := os.Stat(filepath.Join(p, "RustClient.exe")); err == nil {
+			return p, scanned
+		}
+	}
+	if depth <= 0 || scanned > 500 {
+		return "", scanned
+	}
+	for _, p := range dirs {
+		f, s := findClientDir(p, depth-1, scanned)
+		scanned = s
+		if f != "" {
+			return f, scanned
+		}
+	}
+	return "", scanned
 }
 
 func loadSettings() Settings {
@@ -524,10 +632,13 @@ func (a *App) play(srv a2s.Server) {
 		a.syncStatus("Дождитесь окончания скачивания.")
 		return
 	}
+	a.resolveGameDir() // нашёл клиент в подпапке — GameDir поправлен и сохранён
 	exe := filepath.Join(a.settings.GameDir, "RustClient.exe")
 	if _, err := os.Stat(exe); err != nil {
 		r := walk.MsgBox(a.mw, "Клиент не найден",
-			fmt.Sprintf("RustClient.exe не найден в папке:\n%s\n\nСкачать клиент сейчас?", a.settings.GameDir),
+			fmt.Sprintf("RustClient.exe не найден в папке:\n%s\n(проверены и подпапки рядом)\n\n"+
+				"Если клиент уже скачан вручную — укажи его папку в «НАСТРОЙКИ».\n"+
+				"Скачать клиент сейчас?", a.settings.GameDir),
 			walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
 		if r == walk.DlgCmdYes {
 			a.startDownload()
@@ -951,7 +1062,8 @@ func main() {
 	}
 
 	// стартовая вкладка: нет клиента — сразу ЗАГРУЗКИ, иначе СЕРВЕРА
-	if _, err := os.Stat(filepath.Join(app.settings.GameDir, "RustClient.exe")); err != nil {
+	// (resolveGameDir находит клиент в подпапках и правит GameDir)
+	if _, err := os.Stat(filepath.Join(app.resolveGameDir(), "RustClient.exe")); err != nil {
 		app.applyTabUI("dl")
 		app.status.SetText("Клиент не найден — открой вкладку ЗАГРУЗКИ.")
 	} else {
