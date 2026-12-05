@@ -12,25 +12,29 @@ make_update.py — инкрементальные обновления клие�
 Этот скрипт сравнивает ДВЕ ПАПКИ КЛИЕНТА по SHA-256 каждого файла и готовит
 всё нужное для релиза:
 
-  1) diff — собрать патч-пакет:
-       python tools/make_update.py diff --old-dir "D:\\rust\\Rust263" --new-dir "D:\\rust\\Rust263_new" --version 264
+  1) diff — собрать патч-пакет. --old-dir — ТОЧНАЯ копия ОПУБЛИКОВАННОЙ
+     сборки (ровно то, что сейчас лежит в релизе), --new-dir — новая сборка.
+     Если старой папки на диске нет — распакуй архив релиза (rust_client_263.rar,
+     многотомный открывается файлом .001) в чистую папку и укажи её:
+       python make_update.py diff --old-dir "D:\\rust\\Rust263_old" --new-dir "D:\\rust\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
      Результат в out_update/:
-       update_263_to_264.zip            — патч (если >1.9 ГБ — части .001, .002…)
-       update-manifest.json             — секция «update» для client-manifest.json
-       README-ЗАЛИВКА.txt               — шпаргалка по публикации
+       update_263_to_263.1.zip    — патч (если >1.9 ГБ — части .001, .002…)
+       update-manifest.json       — секция «update» для client-manifest.json
+       changed-files.txt          — что вошло в патч / что удалится
+       README-ЗАЛИВКА.txt         — шпаргалка по публикации
 
-  2) merge — влить готовую секцию «update» в манифест полной сборки:
-       python tools/make_update.py merge --full release_client-264/manifest.json \
-           --update out_update/update-manifest.json --tag client-264
-     Результат: client-manifest.json — закинь в корень репозитория
-     (или попроси ассистента).
+  2) merge — влить секцию «update» в манифест и (по желанию) сразу
+     закоммитить манифест в корень репозитория:
+       python make_update.py merge --full client-manifest.json --update out_update/update-manifest.json --tag client-263 --push
+     Для ретро-патча в существующий релиз --full — актуальный
+     client-manifest.json из корня репо; для нового релиза — manifest.json
+     из release_client-*. --push нужен `gh auth login` или переменная GH_TOKEN.
 
-Как выглядит обновление у игрока: при запуске лаунчер видит новую версию в
-servers.json, показывает «Доступна новая версия клиента», а при подтверждении
-скачивает ПАТЧ (его размер и SHA-256 — в секции update), распаковывает поверх
-папки клиента, удаляет файлы из «remove» и пишет новую метку версии.
-Полная сборка по «parts» остаётся запасным путём: свежие игроки и те, у кого
-версия не совпала с update.from, качают её как раньше.
+Как выглядит обновление у игрока: при запуске лаунчер сравнивает метку версии
+в папке клиента (client_version.txt) с clientVersion из servers.json; если
+различаются и update.from совпал с установленной версией — всплывает
+«Доступна новая версия клиента» с размером ПАТЧА, и по подтверждению качается
+только патч. Полная сборка по «parts» остаётся запасным путём.
 
 Только стандартная библиотека Python 3.8+. Файлы клиента не изменяются.
 """
@@ -123,9 +127,27 @@ def read_version_marker(client_dir: str) -> str:
 def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes):
     patterns = DEFAULT_EXCLUDES + list(extra_excludes)
     if not os.path.isdir(old_dir):
-        sys.exit(f"Папка старого клиента не найдена: {old_dir}")
+        sys.exit(
+            f"Папка старого клиента не найдена: {old_dir}\n"
+            "\n"
+            "--old-dir должен указывать на ТОЧНУЮ копию ОПУБЛИКОВАННОЙ сборки "
+            f"{from_version} (ровно то, что сейчас качается из релиза), а не на "
+            "папку с оптимизацией. Где её взять:\n"
+            "  а) исходная папка клиента, из которой делали релиз, — укажи её путь;\n"
+            "  б) если на диске остался архив — распакуй его в ЧИСТУЮ папку\n"
+            "     (многотомный архив открывается файлом .rar.001), например:\n"
+            f"       rar x D:\\rust\\rust_client_263.rar {old_dir}\\\n"
+            "  в) если архива нет — скачай части из релиза и распакуй так же.\n"
+            "\n"
+            "Сравнение идёт по SHA-256 каждого файла: лишние/чужие файлы в старой\n"
+            "папке попадут в список remove патча, поэтому распаковывай в чистую папку\n"
+            "и не указывай старой ту папку, где делалась оптимизация."
+        )
     if not os.path.isdir(new_dir):
-        sys.exit(f"Папка нового клиента не найдена: {new_dir}")
+        sys.exit(
+            f"Папка нового клиента не найдена: {new_dir}\n"
+            "--new-dir — это новая (оптимизированная) сборка, с которой сравниваем."
+        )
     if from_version == version:
         sys.exit(f"--from-version ({from_version}) совпадает с --version ({version}): "
                  f"патч «в себя же» бессмысленен — лаунчер такую секцию игнорирует. "
@@ -153,9 +175,22 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
 
     os.makedirs(out_dir, exist_ok=True)
     base_name = f"update_{from_version}_to_{version}"
+
+    # список изменений — чтобы перед заливкой глазами проверить состав патча
+    lst = os.path.join(out_dir, "changed-files.txt")
+    with open(lst, "w", encoding="utf-8") as f:
+        f.write("# вошли в патч (новые/изменившиеся файлы)\n")
+        for rel in changed:
+            f.write(rel + "\n")
+        if removed:
+            f.write("\n# будут удалены у игрока\n")
+            for rel in removed:
+                f.write(rel + "\n")
+
     zip_path = os.path.join(out_dir, base_name + ".zip")
     total_new = sum(new_files[r][0] for r in changed)
     print(f"Изменилось/добавилось файлов: {len(changed)} ({human(total_new)}), удалится: {len(removed)}")
+    print(f"Список изменений: {lst}")
     print(f"Сборка патча {zip_path} …")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -232,40 +267,121 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
         with open(mpath, "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
 
+    # шпаргалка под ФАКТИЧЕСКИЙ тег: обычно патч заливается в тот релиз,
+    # что назван в --tag (для ретро-патча это старый релиз)
+    rel_tag = tag or f"client-{version}"
+    retro = bool(tag) and tag != f"client-{version}"
+    if len(parts) > 1:
+        parts_note = " + ещё части: " + ", ".join(p["file"] for p in parts[1:])
+        upload_files = " ".join(f'"{out_dir}/{p["file"]}"' for p in parts)
+    else:
+        parts_note = ""
+        upload_files = f'"{out_dir}/{parts[0]["file"]}"'
+    retro_note = ""
+    if retro:
+        retro_note = (
+            f"\n\nВАЖНО: тег {rel_tag} не совпадает с client-{version} — это «ретро-патч» "
+            f"в СТАРЫЙ релиз. Полная сборка в нём остаётся старой ({from_version}), а метка "
+            f"версии станет {version}: клиент, установленный ПОСЛЕ публикации, получит старые "
+            f"файлы под новой меткой. Когда будет время — пересобери полную сборку {version} "
+            f"(tools/pack_client.py pack) и залей отдельным релизом client-{version}."
+        )
     note = os.path.join(out_dir, "README-ЗАЛИВКА.txt")
     with open(note, "w", encoding="utf-8") as f:
         f.write(f"""ПАТЧ-ПАКЕТ {from_version} -> {version}
-=============================={"=" * (len(from_version) + len(version) + 3)}
+====================================
 
-Файлы здесь:
-  * {parts[0]['file']}{' + ещё части' if len(parts) > 1 else ''} — сам патч ({human(whole_size)})
+Файлы здесь (папка {out_dir}):
+  * {parts[0]['file']}{parts_note} — сам патч ({human(whole_size)})
   * update-manifest.json — секция «update» для client-manifest.json
+  * changed-files.txt — что вошло в патч и что удалится у игрока
 
-Что делать (событийное обновление):
-  1. Собери и залей ПОЛНУЮ сборку новой версии как обычно
-     (tools/pack_client.py pack + gh release create/upload + публикация).
-  2. В ТОТ ЖЕ релиз добавь части патча:
-       gh release upload client-{version} "{out_dir}/{parts[0]['file']}" --clobber
-  3. Обнови client-manifest.json в корне репозитория:
-       python tools/make_update.py merge --full release_client-{version}/manifest.json \\
-           --update "{out_dir}/update-manifest.json" --tag client-{version}
-     полученный client-manifest.json закинь в корень репо
-     (или попроси ассистента: «запуши client-manifest.json с патчем {from_version}->{version}»).
-  4. В servers.json поменяй clientVersion на "{version}" (workflow делает это сам).
+ПУБЛИКАЦИЯ (патч заливается в релиз {rel_tag}):
+  1. Залей части патча в релиз:
+       gh release upload {rel_tag} {upload_files} --clobber
+  2. Влей патч в манифест и закоммить его в корень репозитория:
+       curl -o client-manifest.json https://raw.githubusercontent.com/{REPO}/main/client-manifest.json
+       python make_update.py merge --full client-manifest.json --update "{out_dir}/update-manifest.json" --tag {rel_tag} --push
+     (--push закоммитит client-manifest.json сам; нужен `gh auth login` или GH_TOKEN.
+      Без --push: закинь готовый client-manifest.json в корень репо руками или попроси ассистента.)
+  3. servers.json: clientVersion должен быть "{version}" (сейчас так и есть — менять не надо).
 
-После публикации игроки с установленной версией {from_version} получат предложение
-обновления и скачают только {human(whole_size)} вместо ~22 ГБ.
-Игроки с другой версией (или без клиента) увидят полную сборку, как раньше.
+После публикации игроки с установленной версией {from_version} при запуске
+лаунчера получат «Доступна новая версия клиента» с размером ПАТЧА
+({human(whole_size)}) и скачают только изменённые файлы вместо ~22 ГБ.
+Игроки с другой версией (или без клиента) увидят полную сборку, как раньше.{retro_note}
 """)
     print()
     print(f"Готово: {mpath}")
     print(f"Патч: {human(whole_size)} (изменённых файлов: {len(changed)}, удалённых: {len(removed)})")
     print(f"Подсказки: {note}")
+    print("Дальше:")
+    print(f"  1) gh release upload {rel_tag} {upload_files} --clobber")
+    print(f"  2) curl -o client-manifest.json https://raw.githubusercontent.com/{REPO}/main/client-manifest.json")
+    print(f'  3) python make_update.py merge --full client-manifest.json --update "{mpath}" --tag {rel_tag} --push')
     if not tag:
         print("URL-ы частей не проставлены — при заливке укажи --tag client-<версия> (режим merge проставит сам).")
 
 
-def merge_manifests(full_path, update_path, tag, out_path):
+def gh_token() -> str:
+    """Токен для --push: GH_TOKEN/GITHUB_TOKEN или `gh auth token`."""
+    tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if tok and tok.strip():
+        return tok.strip()
+    try:
+        import subprocess
+        out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=30)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def push_manifest(path: str, commit_msg: str):
+    """Закоммитить client-manifest.json в корень репозитория (Contents API)."""
+    import base64
+    import urllib.error
+    import urllib.request
+
+    tok = gh_token()
+    if not tok:
+        sys.exit("Не нашёл токен для --push: выполни `gh auth login` или задай переменную GH_TOKEN.")
+    api = f"https://api.github.com/repos/{REPO}/contents/client-manifest.json"
+    hdr = {
+        "Authorization": f"Bearer {tok}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "make_update.py",
+    }
+    branch = "main"
+    # текущий sha файла (обязателен при обновлении существующего)
+    sha = None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{api}?ref={branch}", headers=hdr), timeout=30) as r:
+            sha = json.load(r).get("sha")
+    except Exception as e:
+        sys.exit(f"Не удалось получить текущий client-manifest.json из репозитория: {e}")
+    with open(path, "rb") as f:
+        content = base64.b64encode(f.read()).decode("ascii")
+    body = {"message": commit_msg, "content": content, "branch": branch}
+    if sha:
+        body["sha"] = sha
+    req = urllib.request.Request(api, data=json.dumps(body).encode("utf-8"), headers=hdr, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            res = json.load(r)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:400]
+        sys.exit(f"GitHub отклонил запись манифеста ({e.code}): {detail}")
+    except Exception as e:
+        sys.exit(f"Не удалось записать client-manifest.json: {e}")
+    commit_sha = (res.get("commit") or {}).get("sha", "")[:10]
+    print(f"client-manifest.json закоммичен в репозиторий (main, {commit_sha}).")
+    print("Через 1–2 минуты лаунчеры игроков увидят обновление (CDN raw-ссылки кэширует до ~5 минут).")
+
+
+def merge_manifests(full_path, update_path, tag, out_path, push=False):
     with open(full_path, "r", encoding="utf-8") as f:
         m = json.load(f)
     with open(update_path, "r", encoding="utf-8") as f:
@@ -304,8 +420,14 @@ def merge_manifests(full_path, update_path, tag, out_path):
     print(f"  версия: {m.get('version')}, частей полной сборки: {len(m.get('parts', []))}, "
           f"патч {upd.get('from')} -> {m.get('version')}: {human(upd.get('size', 0))}, "
           f"удалить файлов: {len(upd.get('remove', []))}")
-    print("Закинь этот файл в корень репозитория (или попроси ассистента), "
-          "и в servers.json поставь clientVersion = \"%s\"." % m.get("version"))
+    if tag and tag != f"client-{m.get('version')}":
+        print(f"  ретро-патч: части патча обязаны лежать в релизе {tag} "
+              f"(gh release upload {tag} ... --clobber), иначе у игроков будет 404.")
+    if push:
+        push_manifest(out_path, f"client-manifest: патч {upd.get('from')} -> {m.get('version')}")
+    else:
+        print("Закинь этот файл в корень репозитория (или попроси ассистента), "
+              "и проверь servers.json: clientVersion = \"%s\"." % m.get("version"))
 
 
 def main():
@@ -313,14 +435,14 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("diff", help="собрать патч-пакет по двум папкам клиента")
-    p1.add_argument("--old-dir", required=True, help="папка ТЕКУЩЕЙ опубликованной сборки")
+    p1.add_argument("--old-dir", required=True, help="папка ТЕКУЩЕЙ опубликованной сборки (точная копия релиза)")
     p1.add_argument("--new-dir", required=True, help="папка НОВОЙ сборки")
-    p1.add_argument("--version", required=True, help="новая версия, напр. 264")
+    p1.add_argument("--version", required=True, help="новая версия, напр. 263.1")
     p1.add_argument("--from-version", default=None,
                     help="версия, с которой обновляем (по умолчанию — метка в old-dir/client_version.txt, иначе 263)")
     p1.add_argument("--out-dir", default="out_update", help="куда складывать (по умолчанию out_update)")
     p1.add_argument("--part-size", type=int, default=DEFAULT_PART_MB, help="размер части в МБ (по умолчанию 1900)")
-    p1.add_argument("--tag", default=None, help="тег релиза (напр. client-264) — сразу проставить URL-ы")
+    p1.add_argument("--tag", default=None, help="тег релиза (напр. client-263) — сразу проставить URL-ы")
     p1.add_argument("--exclude", action="append", default=[], help="доп. маска исключения (можно несколько раз)")
 
     p2 = sub.add_parser("merge", help="влить секцию update в манифест полной сборки")
@@ -331,6 +453,9 @@ def main():
     p2.add_argument("--update", required=True, help="update-manifest.json из режима diff")
     p2.add_argument("--tag", default=None, help="тег релиза для проставления URL-ов")
     p2.add_argument("--out", default="client-manifest.json", help="куда писать (по умолчанию client-manifest.json)")
+    p2.add_argument("--push", action="store_true",
+                    help="сразу закоммитить client-manifest.json в корень репозитория "
+                         "(нужен `gh auth login` или переменная GH_TOKEN)")
 
     args = ap.parse_args()
     if args.cmd == "diff":
@@ -343,7 +468,7 @@ def main():
         build_patch(args.old_dir, args.new_dir, args.version, from_version,
                     args.out_dir, args.part_size, args.tag, args.exclude)
     else:
-        merge_manifests(args.full, args.update, args.tag, args.out)
+        merge_manifests(args.full, args.update, args.tag, args.out, args.push)
 
 
 if __name__ == "__main__":
