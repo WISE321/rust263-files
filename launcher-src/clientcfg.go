@@ -300,7 +300,7 @@ func advGrid(group int, refs []advRef, m map[string]string, onChanged func()) de
 }
 
 // openAdvancedSettings — диалог расширенных настроек (чего нет в меню игры).
-// Каждое изменение комбокса сразу пишется в cfg/client.cfg: карта текущих
+// Каждое изменение комбобокса сразу пишется в cfg/client.cfg: карта текущих
 // значений сравнивается с файлом, и пишется только реальная разница — события
 // при построении диалога ничего не перезаписывают.
 func (a *App) openAdvancedSettings(gameDir string) {
