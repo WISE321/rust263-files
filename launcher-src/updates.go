@@ -365,26 +365,33 @@ func (a *App) launcherUpdateAvailable() (url, want, key string) {
 		return url, want, want
 	}
 	// пересборка с той же меткой-датой: ловим по размеру exe на сервере.
+	// Размер СОВПАЛ с нашим файлом — на сервере та же сборка, обновления нет:
+	// без этой проверки каждый запуск снова предлагал бы «пересобранную
+	// сборку» тем, кто уже обновился, и вечно держал полосу обновления.
 	// key = «версия|размер»: по нему игрок может один раз ответить «Нет»
 	// (launcher_declined.txt), и окно не всплывает до СЛЕДУЮЩЕЙ сборки.
-	if n, ok := remoteExeSize(url); ok {
+	if n, local, ok := remoteExeSize(url); ok {
+		if n == local {
+			return "", "", ""
+		}
 		return url, want, fmt.Sprintf("%s|%d", want, n)
 	}
 	return "", "", ""
 }
 
-// remoteExeSize — размер exe на сервере (HEAD: прямая ссылка + зеркало
-// jsDelivr). ok=false при ошибке сети/неизвестном размере: молчим, не пугаем
-// игрока ложным «есть обновление».
-func remoteExeSize(url string) (int64, bool) {
+// remoteExeSize — размер exe на сервере и размер нашего exe (HEAD: прямая
+// ссылка + зеркало jsDelivr). ok=false при ошибке сети/неизвестном размере:
+// молчим, не пугаем игрока ложным «есть обновление».
+func remoteExeSize(url string) (remote, local int64, ok bool) {
 	exe, err := os.Executable()
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	fi, err := os.Stat(exe)
 	if err != nil || fi.Size() <= 0 {
-		return 0, false
+		return 0, 0, false
 	}
+	local = fi.Size()
 	candidates := []string{url}
 	if m := a2s.MirrorURL(url); m != "" {
 		candidates = append(candidates, m)
@@ -406,10 +413,10 @@ func remoteExeSize(url string) (int64, bool) {
 		n := resp.ContentLength
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK && n > 0 {
-			return n, true
+			return n, local, true
 		}
 	}
-	return 0, false
+	return 0, local, false
 }
 
 // downloadToFile — GET в файл с колбэком прогресса (для самообновления).
