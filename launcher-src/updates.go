@@ -256,9 +256,6 @@ func (a *App) syncVersions() {
 				a.verRemote.SetText("Актуальная версия: " + remote)
 			}
 		}
-		if a.lblGfx != nil {
-			a.lblGfx.SetText(a.gfxStateText())
-		}
 		if a.lblUpdate != nil {
 			// РАНЬШЕ здесь был только SetVisible, а сам текст метки нигде не
 			// задавался (даже в declarative нет Text:) — строка включалась
@@ -707,53 +704,16 @@ func browseFolder(owner win.HWND, title string) (string, bool) {
 
 // ---------------------------------------------------------------- настройки
 
-// comboRef — связь одной персональной настройки с её ComboBox в диалоге.
-type comboRef struct {
-	s  gfxSetting
-	cb *walk.ComboBox
-}
-
-// openSettings — диалог настроек из пяти вкладок: запуск, пресет/FPS/память,
-// персональные настройки графики, тени и эффекты, экран. Персональные
-// настройки (см. gfx.go) поверх пресета: «Не менять» = берётся значение
-// пресета, конкретное значение = жёстко прописывается в cfg/client.cfg.
+// openSettings — диалог настроек лаунчера: папка игры и системные фиксы
+// запуска. Настроек графики здесь с 06.12.2026 НЕТ: оптимизация вшита в сам
+// клиент (cfg/client.cfg, генерирует tools/gen_client_cfg.py из конфига
+// современного Rust) и меняется в НАСТРОЙКАХ САМОЙ ИГРЫ или консоли F1.
+// Лаунчер cfg/client.cfg больше не пишет и не перезаписывает — единственный
+// хозяин настроек сам клиент и игрок.
 func (a *App) openSettings() {
 	var dlg *walk.Dialog
 	var leDir *walk.LineEdit
-	var cbGfx, cbFps, cbMem *walk.ComboBox
 	var cbPrio, cbGPU, cbFSO *walk.CheckBox
-
-	// персональных настроек конечное число — ссылки на их ComboBox стабильны
-	n := 0
-	for i := range gfxSettings {
-		if len(gfxSettings[i].opts) > 0 {
-			n++
-		}
-	}
-	allRefs := make([]comboRef, 0, n)
-
-	// gridPage — Grid «подпись — комбобокс» (две пары в строке) для страницы
-	// с номером page: 1 = Графика, 2 = Тени и эффекты, 3 = Экран.
-	gridPage := func(page int) dec.Widget {
-		var kids []dec.Widget
-		for i := range gfxSettings {
-			s := gfxSettings[i]
-			if s.page != page || len(s.opts) == 0 {
-				continue
-			}
-			allRefs = append(allRefs, comboRef{s: s})
-			ref := &allRefs[len(allRefs)-1]
-			idx := 0
-			if v := strings.TrimSpace(a.settings.GfxOverrides[s.id]); v != "" {
-				idx = overrideIndex(s, v)
-			}
-			kids = append(kids,
-				dec.Label{Text: s.label, TextColor: colText},
-				dec.ComboBox{AssignTo: &ref.cb, Model: overrideNames(s), CurrentIndex: idx},
-			)
-		}
-		return dec.Composite{Layout: dec.Grid{Columns: 4, Spacing: 4}, Children: kids}
-	}
 
 	exePath := func() string {
 		dir := a.settings.GameDir
@@ -767,89 +727,35 @@ func (a *App) openSettings() {
 		AssignTo:   &dlg,
 		Title:      "Настройки",
 		Background: dB(colSide),
-		MinSize:    dec.Size{Width: 780, Height: 620},
-		Layout:     dec.VBox{Margins: dec.Margins{Left: 12, Right: 12, Top: 10, Bottom: 10}, Spacing: 4},
+		MinSize:    dec.Size{Width: 660, Height: 400},
+		Layout:     dec.VBox{Margins: dec.Margins{Left: 12, Right: 12, Top: 10, Bottom: 10}, Spacing: 6},
 		Children: []dec.Widget{
-			dec.TabWidget{
-				Pages: []dec.TabPage{
-					{
-						Title:  "Запуск",
-						Layout: dec.VBox{Spacing: 6},
-						Children: []dec.Widget{
-							dec.Label{Text: "Папка игры (куда распаковать клиент):", TextColor: colText},
-							dec.Composite{
-								Layout: dec.HBox{MarginsZero: true, Spacing: 6},
-								Children: []dec.Widget{
-									dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`},
-									dec.PushButton{Text: "Обзор…", MinSize: dec.Size{Width: 90}, OnClicked: func() {
-										if p, ok := browseFolder(dlg.Handle(), "Выбери папку для установки клиента"); ok && p != "" {
-											leDir.SetText(p)
-										}
-									}},
-								},
-							},
-							dec.VSpacer{Size: 8},
-							dec.CheckBox{AssignTo: &cbPrio, Text: "Запускать игру с высоким приоритетом", Checked: a.settings.PriorityHigh},
-							dec.Label{Text: "Помогает, когда фоном открыты браузер или Discord — ОС реже отнимает время у игры.", TextColor: colTextDim, Font: fontSubtitle},
-							dec.VSpacer{Size: 8},
-							dec.CheckBox{AssignTo: &cbGPU, Text: "Запускать игру на производительном GPU (ноутбуки с двумя видеокартами)",
-								Checked: gpuPrefActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
-							dec.CheckBox{AssignTo: &cbFSO, Text: "Отключить «оптимизации полного экрана» Windows (стабильнее FPS)",
-								Checked: fsoActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
-							dec.VSpacer{StretchFactor: 1},
-							dec.Label{Text: "Фиксы пишутся только в реестр текущего пользователя (без прав администратора);", TextColor: colTextDim, Font: fontSubtitle},
-							dec.Label{Text: "снял галочку — сохранил — всё вернулось как было. Применяются при сохранении.", TextColor: colTextDim, Font: fontSubtitle},
-						},
-					},
-					{
-						Title:  "Пресет и FPS",
-						Layout: dec.VBox{Spacing: 6},
-						Children: []dec.Widget{
-							dec.Label{Text: "Пресет графики (как в новом Rust):", TextColor: colText},
-							dec.ComboBox{AssignTo: &cbGfx, Model: presetNames, CurrentIndex: presetIndex(a.settings.GraphicsPreset)},
-							dec.Label{Text: "Лимит FPS:", TextColor: colText},
-							dec.ComboBox{AssignTo: &cbFps, Model: fpsNames, CurrentIndex: fpsIndex(a.settings.FpsLimit)},
-							dec.Label{Text: "Память и фризы (сборщик мусора):", TextColor: colText},
-							dec.ComboBox{AssignTo: &cbMem, Model: memNames, CurrentIndex: memIndex(a.settings.MemMode)},
-							dec.VSpacer{Size: 4},
-							dec.Label{Text: "gc.buffer — буфер сборщика мусора (в игре по умолчанию 256 МБ). Больше буфер = реже циклы сборки =", TextColor: colTextDim, Font: fontSubtitle},
-							dec.Label{Text: "меньше фризов, но выше расход ОЗУ; 1024–2048 МБ ставь при 16+ ГБ ОЗУ. «Экономия ОЗУ» собирает мусор чаще:", TextColor: colTextDim, Font: fontSubtitle},
-							dec.Label{Text: "пиковое потребление памяти ниже, нагрузка на процессор чуть выше.", TextColor: colTextDim, Font: fontSubtitle},
-							dec.VSpacer{Size: 4},
-							dec.Label{Text: "Пресет дописывается в cfg/client.cfg перед каждым запуском игры:", TextColor: colTextDim, Font: fontSubtitle},
-							dec.Label{Text: "чувствительность, звук и бинды не трогаются. «Не менять» = как выставлено в игре.", TextColor: colTextDim, Font: fontSubtitle},
-						},
-					},
-					{
-						Title:  "Графика",
-						Layout: dec.VBox{MarginsZero: true, Spacing: 6},
-						Children: []dec.Widget{
-							gridPage(1),
-							dec.VSpacer{StretchFactor: 1},
-							dec.Label{Text: "«Не менять» = значение из пресета. Конкретное значение перекрывает пресет.", TextColor: colTextDim, Font: fontSubtitle},
-						},
-					},
-					{
-						Title:  "Тени и эффекты",
-						Layout: dec.VBox{MarginsZero: true, Spacing: 6},
-						Children: []dec.Widget{
-							gridPage(2),
-							dec.VSpacer{StretchFactor: 1},
-							dec.Label{Text: "Тени — самая дорогая часть картинки: «Нет» + дистанция 50 дают максимальный FPS.", TextColor: colTextDim, Font: fontSubtitle},
-						},
-					},
-					{
-						Title:  "Экран",
-						Layout: dec.VBox{MarginsZero: true, Spacing: 6},
-						Children: []dec.Widget{
-							gridPage(3),
-							dec.VSpacer{StretchFactor: 1},
-							dec.Label{Text: "Режим экрана и разрешение применяются параметрами запуска движка Unity —", TextColor: colTextDim, Font: fontSubtitle},
-							dec.Label{Text: "работают на любой сборке клиента и применяются при следующем запуске игры.", TextColor: colTextDim, Font: fontSubtitle},
-						},
-					},
+			dec.Label{Text: "Папка игры (куда распаковать клиент):", TextColor: colText},
+			dec.Composite{
+				Layout: dec.HBox{MarginsZero: true, Spacing: 6},
+				Children: []dec.Widget{
+					dec.LineEdit{AssignTo: &leDir, Text: a.settings.GameDir, CueBanner: `C:\Rust263`},
+					dec.PushButton{Text: "Обзор…", MinSize: dec.Size{Width: 90}, OnClicked: func() {
+						if p, ok := browseFolder(dlg.Handle(), "Выбери папку для установки клиента"); ok && p != "" {
+							leDir.SetText(p)
+						}
+					}},
 				},
 			},
+			dec.VSpacer{Size: 8},
+			dec.CheckBox{AssignTo: &cbPrio, Text: "Запускать игру с высоким приоритетом", Checked: a.settings.PriorityHigh},
+			dec.Label{Text: "Помогает, когда фоном открыты браузер или Discord — ОС реже отнимает время у игры.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.VSpacer{Size: 8},
+			dec.CheckBox{AssignTo: &cbGPU, Text: "Запускать игру на производительном GPU (ноутбуки с двумя видеокартами)",
+				Checked: gpuPrefActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
+			dec.CheckBox{AssignTo: &cbFSO, Text: "Отключить «оптимизации полного экрана» Windows (стабильнее FPS)",
+				Checked: fsoActive(filepath.Join(a.settings.GameDir, "RustClient.exe"))},
+			dec.VSpacer{StretchFactor: 1},
+			dec.Label{Text: "Графика настраивается в САМОЙ ИГРЕ: ESC → НАСТРОЙКИ (Графика/Объекты/Эффекты/Экран)", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "или в консоли F1. Оптимизация уже вшита в клиент (cfg\\client.cfg) — лаунчер её не трогает.", TextColor: colTextDim, Font: fontSubtitle},
+			dec.VSpacer{Size: 6},
+			dec.Label{Text: "Фиксы пишутся только в реестр текущего пользователя (без прав администратора);", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "снял галочку — сохранил — всё вернулось как было. Применяются при сохранении.", TextColor: colTextDim, Font: fontSubtitle},
 			dec.Composite{
 				Layout: dec.HBox{},
 				Children: []dec.Widget{
@@ -857,33 +763,7 @@ func (a *App) openSettings() {
 						if p := strings.TrimSpace(leDir.Text()); p != "" {
 							a.settings.GameDir = p
 						}
-						if cbGfx != nil {
-							if i := cbGfx.CurrentIndex(); i >= 0 && i < len(presetKeys) {
-								a.settings.GraphicsPreset = presetKeys[i]
-							}
-						}
-						if cbFps != nil {
-							if i := cbFps.CurrentIndex(); i >= 0 && i < len(fpsKeys) {
-								a.settings.FpsLimit = fpsKeys[i]
-							}
-						}
-						if cbMem != nil {
-							if i := cbMem.CurrentIndex(); i >= 0 && i < len(memKeys) {
-								a.settings.MemMode = memKeys[i]
-							}
-						}
 						a.settings.PriorityHigh = cbPrio != nil && cbPrio.Checked()
-						ov := a.settings.GfxOverrides
-						if ov == nil {
-							ov = map[string]string{}
-						}
-						for _, r := range allRefs {
-							if r.cb == nil {
-								continue
-							}
-							ov[r.s.id] = overrideValue(r.s, r.cb.CurrentIndex())
-						}
-						a.settings.GfxOverrides = ov
 						if err := saveSettings(a.settings); err != nil {
 							walk.MsgBox(dlg, "Ошибка", "Не удалось сохранить настройки: "+err.Error(), walk.MsgBoxIconError)
 							return
@@ -900,15 +780,7 @@ func (a *App) openSettings() {
 								walk.MsgBox(dlg, "Фикс экрана", "Не удалось записать в реестр:\n"+err.Error(), walk.MsgBoxIconWarning)
 							}
 						}
-						if err := a.writeClientCfg(); err != nil {
-							walk.MsgBox(dlg, "Настройки",
-								"Настройки сохранены, но записать cfg/client.cfg пока не удалось:\n"+err.Error()+
-									"\n\nПресет применится перед запуском игры.",
-								walk.MsgBoxIconWarning)
-						}
-						// показать игроку, что оптимизация включилась и куда записалась:
-						// раньше диалог закрывался молча — казалось, что «настройки не пришли»
-						a.syncStatus("Настройки сохранены. " + a.gfxStateText())
+						a.syncStatus("Настройки сохранены.")
 						dlg.Accept()
 					}},
 					dec.HSpacer{},
