@@ -256,6 +256,9 @@ func (a *App) syncVersions() {
 				a.verRemote.SetText("Актуальная версия: " + remote)
 			}
 		}
+		if a.lblGfx != nil {
+			a.lblGfx.SetText(a.gfxStateText())
+		}
 		if a.lblUpdate != nil {
 			// РАНЬШЕ здесь был только SetVisible, а сам текст метки нигде не
 			// задавался (даже в declarative нет Text:) — строка включалась
@@ -903,6 +906,9 @@ func (a *App) openSettings() {
 									"\n\nПресет применится перед запуском игры.",
 								walk.MsgBoxIconWarning)
 						}
+						// показать игроку, что оптимизация включилась и куда записалась:
+						// раньше диалог закрывался молча — казалось, что «настройки не пришли»
+						a.syncStatus("Настройки сохранены. " + a.gfxStateText())
 						dlg.Accept()
 					}},
 					dec.HSpacer{},
