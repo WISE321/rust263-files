@@ -25,8 +25,8 @@ make_update.py — инкрементальные обновления клие�
        changed-files.txt          — что вошло в патч / что удалится
        README-ЗАЛИВКА.txt         — шпаргалка по публикации
 
-  2) merge — влить секцию «update» в манифест и (по желанию) сразу
-     закоммитить манифест в корень репозитория:
+  2) merge --push — влить секцию «update» в манифест, закоммитить
+     манифест в корень репозитория и поднять clientVersion в servers.json:
        python make_update.py merge --full client-manifest.json --update out_update/update-manifest.json --tag client-263 --push
      Для ретро-патча в существующий релиз --full — актуальный
      client-manifest.json из корня репо; для нового релиза — manifest.json
@@ -126,6 +126,22 @@ def read_version_marker(client_dir: str) -> str:
     return ""
 
 
+def drive_roots():
+    """Корни всех доступных дисков (C:\\, D:\\…); вне Windows — корень ФС."""
+    if os.name != "nt":
+        return [os.sep]
+    import string
+    roots = []
+    for letter in string.ascii_uppercase:
+        p = letter + ":\\"
+        try:
+            if os.path.isdir(p):
+                roots.append(p)
+        except OSError:
+            pass
+    return roots
+
+
 def find_client_dirs(root: str, depth: int = 2):
     """Папки рядом с root (глубина до depth), в которых лежит RustClient.exe.
 
@@ -142,24 +158,42 @@ def find_client_dirs(root: str, depth: int = 2):
     except OSError:
         return out
     for e in entries:
-        if e.is_dir() and os.path.isfile(os.path.join(e.path, "RustClient.exe")):
-            out.append(e.path)
+        try:
+            if e.is_dir() and os.path.isfile(os.path.join(e.path, "RustClient.exe")):
+                out.append(e.path)
+        except OSError:
+            pass
     if depth > 1:
         for e in entries:
-            if e.is_dir() and not e.name.startswith((".", "$")):
-                out.extend(find_client_dirs(e.path, depth - 1))
+            try:
+                if e.is_dir() and not e.name.startswith((".", "$")):
+                    out.extend(find_client_dirs(e.path, depth - 1))
+            except OSError:
+                pass
     return sorted(set(out))
 
 
 def hint_client_dirs(old_dir: str) -> str:
-    """Строка-подсказка: какие папки клиента нашлись рядом с указанным путём."""
+    """Строка-подсказка: какие папки клиента нашлись рядом с указанным путём,
+    а если там пусто — на всех дисках."""
     parent = os.path.dirname(os.path.abspath(old_dir)) or "."
     found = find_client_dirs(parent)
+    where = "рядом с " + parent
     if not found:
-        return "Папки клиента рядом с " + parent + " не нашлись — проверь диск и путь."
+        # рядом пусто — ищем по корням всех дисков: папка клиента часто лежит
+        # в другом месте (например, C:\rust_client_263), а не рядом с путём,
+        # который вписали в команду по памяти
+        print("Ищу папки клиента на всех дисках…")
+        for root in drive_roots():
+            found.extend(find_client_dirs(root, 2))
+        found = sorted(set(found))
+        where = "на дисках компьютера"
+    if not found:
+        return ("Папки клиента не нашлись ни рядом с " + parent +
+                ", ни на дисках — проверь путь.")
     lines = "\n".join(f"  - {p}" for p in found[:12])
     more = "" if len(found) <= 12 else "\n  … и ещё " + str(len(found) - 12)
-    return "Папки клиента, найденные рядом с " + parent + ":\n" + lines + more
+    return "Папки клиента, найденные " + where + ":\n" + lines + more
 
 
 def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes):
