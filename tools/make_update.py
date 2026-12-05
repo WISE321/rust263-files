@@ -12,11 +12,13 @@ make_update.py — инкрементальные обновления клие�
 Этот скрипт сравнивает ДВЕ ПАПКИ КЛИЕНТА по SHA-256 каждого файла и готовит
 всё нужное для релиза:
 
-  1) diff — собрать патч-пакет. --old-dir — ТОЧНАЯ копия ОПУБЛИКОВАННОЙ
-     сборки (ровно то, что сейчас лежит в релизе), --new-dir — новая сборка.
-     Если старой папки на диске нет — распакуй архив релиза (rust_client_263.rar,
-     многотомный открывается файлом .001) в чистую папку и укажи её:
-       python make_update.py diff --old-dir "D:\\rust\\Rust263_old" --new-dir "D:\\rust\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
+  1) diff — собрать патч-пакет. --old-dir — папка ТЕКУЩЕЙ опубликованной
+     сборки (у админа это обычно D:\\rust\\rust_client_263 — клиент ДО
+     оптимизации), --new-dir — папка НОВОЙ (оптимизированной) сборки:
+       python make_update.py diff --old-dir "D:\\rust\\rust_client_263" --new-dir "D:\\rust\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
+     Если оптимизация делалась прямо в единственной папке, старую сборку
+     достают из архива первой публикации (многотомный rust_client_263.rar
+     открывается файлом .rar.001) и распаковывают в ЧИСТУЮ папку.
      Результат в out_update/:
        update_263_to_263.1.zip    — патч (если >1.9 ГБ — части .001, .002…)
        update-manifest.json       — секция «update» для client-manifest.json
@@ -124,20 +126,61 @@ def read_version_marker(client_dir: str) -> str:
     return ""
 
 
+def find_client_dirs(root: str, depth: int = 2):
+    """Папки рядом с root (глубина до depth), в которых лежит RustClient.exe.
+
+    Нужно для подсказки, когда админ указал несуществующий путь: почти всегда
+    папка клиента просто называется иначе (rust_client_263, Rust263_new…).
+    Сканируем только имена директорий — сотни тысяч файлов клиента не читаем.
+    """
+    out = []
+    root = os.path.abspath(root)
+    if depth < 0 or not os.path.isdir(root):
+        return out
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return out
+    for e in entries:
+        if e.is_dir() and os.path.isfile(os.path.join(e.path, "RustClient.exe")):
+            out.append(e.path)
+    if depth > 1:
+        for e in entries:
+            if e.is_dir() and not e.name.startswith((".", "$")):
+                out.extend(find_client_dirs(e.path, depth - 1))
+    return sorted(set(out))
+
+
+def hint_client_dirs(old_dir: str) -> str:
+    """Строка-подсказка: какие папки клиента нашлись рядом с указанным путём."""
+    parent = os.path.dirname(os.path.abspath(old_dir)) or "."
+    found = find_client_dirs(parent)
+    if not found:
+        return "Папки клиента рядом с " + parent + " не нашлись — проверь диск и путь."
+    lines = "\n".join(f"  - {p}" for p in found[:12])
+    more = "" if len(found) <= 12 else "\n  … и ещё " + str(len(found) - 12)
+    return "Папки клиента, найденные рядом с " + parent + ":\n" + lines + more
+
+
 def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, extra_excludes):
     patterns = DEFAULT_EXCLUDES + list(extra_excludes)
     if not os.path.isdir(old_dir):
         sys.exit(
             f"Папка старого клиента не найдена: {old_dir}\n"
             "\n"
-            "--old-dir должен указывать на ТОЧНУЮ копию ОПУБЛИКОВАННОЙ сборки "
-            f"{from_version} (ровно то, что сейчас качается из релиза), а не на "
-            "папку с оптимизацией. Где её взять:\n"
-            "  а) исходная папка клиента, из которой делали релиз, — укажи её путь;\n"
-            "  б) если на диске остался архив — распакуй его в ЧИСТУЮ папку\n"
-            "     (многотомный архив открывается файлом .rar.001), например:\n"
+            "--old-dir — это папка ТЕКУЩЕЙ ОПУБЛИКОВАННОЙ сборки (то, что сейчас\n"
+            "качается из релиза), а НЕ папка с оптимизацией. Если твой клиент\n"
+            "лежит в папке rust_client_263 (или как её ещё назвали) — просто\n"
+            "укажи её путь, переименовывать не нужно:\n"
+            f'  python make_update.py diff --old-dir "D:\\rust\\rust_client_263" --new-dir "{new_dir}" --version {version} --from-version {from_version} --tag client-263\n'
+            "\n"
+            + hint_client_dirs(old_dir) + "\n"
+            "\n"
+            "Если подходящей папки нет — достань старую сборку из архива:\n"
+            "  а) архив остался на диске — распакуй его в ЧИСТУЮ папку\n"
+            "     (многотомный архив открывается файлом .rar.001):\n"
             f"       rar x D:\\rust\\rust_client_263.rar {old_dir}\\\n"
-            "  в) если архива нет — скачай части из релиза и распакуй так же.\n"
+            "  б) архива нет — скачай части из релиза и распакуй так же.\n"
             "\n"
             "Сравнение идёт по SHA-256 каждого файла: лишние/чужие файлы в старой\n"
             "папке попадут в список remove патча, поэтому распаковывай в чистую папку\n"
@@ -146,12 +189,30 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
     if not os.path.isdir(new_dir):
         sys.exit(
             f"Папка нового клиента не найдена: {new_dir}\n"
-            "--new-dir — это новая (оптимизированная) сборка, с которой сравниваем."
+            "\n"
+            "--new-dir — это папка НОВОЙ (оптимизированной) сборки, с которой\n"
+            "сравниваем: обычно это копия клиента, в которой делалась оптимизация\n"
+            "(напр. D:\\rust\\Rust263_new).\n"
+            "\n"
+            + hint_client_dirs(new_dir)
         )
     if from_version == version:
         sys.exit(f"--from-version ({from_version}) совпадает с --version ({version}): "
                  f"патч «в себя же» бессмысленен — лаунчер такую секцию игнорирует. "
                  f"Проверь аргументы.")
+    # папка обязана быть папкой КЛИЕНТА, а не архивом/чужой папкой: без этой
+    # проверки diff двух «не-клиентов» молча выдал бы мусорный патч
+    for label, d in (("старой (--old-dir)", old_dir), ("новой (--new-dir)", new_dir)):
+        if not os.path.isfile(os.path.join(d, "RustClient.exe")):
+            nested = find_client_dirs(d, 2)
+            if nested:
+                hint = "\nВнутри неё нашлись папки клиента — возможно, нужен один из этих путей:\n" + "\n".join(f"  - {p}" for p in nested[:12])
+            else:
+                hint = "\nЕсли архив распаковался во вложенную папку — укажи путь до неё."
+            sys.exit(
+                f"В {label} папке нет RustClient.exe: {d}\n"
+                f"Это не папка клиента (архив? чужая папка?).{hint}"
+            )
 
     print(f"Старая папка: {old_dir}")
     print(f"Новая папка:  {new_dir}")
