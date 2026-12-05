@@ -102,10 +102,11 @@ gh release upload client-263 "out_update/update_263_to_263.1.zip" --clobber -R W
 curl -o client-manifest.json https://raw.githubusercontent.com/WISE321/rust263-files/main/client-manifest.json
 python make_update.py merge --full client-manifest.json --update "out_update/update-manifest.json" --tag client-263 --push
 ```
-5. И только теперь подними clientVersion в servers.json до 263.1 (merge сам servers.json не
-   трогает; для НОВОГО релиза client-* значение подхватывает workflow «Манифест клиента»).
-   Без этого шага уведомление не придёт никому; с ним игроки получат «доступна новая версия»
-   и скачают только патч, а не полную сборку.
+5. clientVersion в servers.json. merge --push делает это САМ (коммит
+   «servers.json: clientVersion … -> …» сразу после манифеста). Если пушил без --push —
+   подними clientVersion до 263.1 руками: без этого шага уведомление не придёт никому;
+   с ним игроки получат «доступна новая версия» и скачают только патч, а не полную сборку.
+   (Для НОВОГО релиза client-* значение подхватывает workflow «Манифест клиента».)
 
 ## 2. Включить workflow «Манифест клиента» (1 минута, один раз)
 
