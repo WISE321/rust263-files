@@ -461,13 +461,13 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
   2. Влей патч в манифест и закоммить его в корень репозитория:
        curl -o client-manifest.json https://raw.githubusercontent.com/{REPO}/main/client-manifest.json
        python make_update.py merge --full client-manifest.json --update "{out_dir}/update-manifest.json" --tag {rel_tag} --push
-      (--push закоммитит client-manifest.json И поднимет clientVersion в servers.json до
+     (--push закоммитит client-manifest.json И поднимет clientVersion в servers.json до
        {version}; нужен `gh auth login` или GH_TOKEN. Без --push: закинь готовый
        client-manifest.json в корень репо и подними clientVersion в servers.json руками
        или попроси ассистента.)
   3. servers.json: clientVersion станет "{version}" — merge --push делает это сам.
-      Без --push поменяй clientVersion в servers.json руками: пока там стоит старая
-      метка, лаунчер молчит и уведомление об обновлении («патч») не приходит никому.
+     Без --push поменяй clientVersion в servers.json руками: пока там стоит старая
+     метка, лаунчер молчит и уведомление об обновлении («патч») не приходит никому.
 
 После публикации игроки с установленной версией {from_version} при запуске
 лаунчера получат «Доступна новая версия клиента» с размером ПАТЧА
