@@ -13,9 +13,9 @@ make_update.py — инкрементальные обновления клие�
 всё нужное для релиза:
 
   1) diff — собрать патч-пакет. --old-dir — папка ТЕКУЩЕЙ опубликованной
-     сборки (у админа это обычно D:\\rust\\rust_client_263 — клиент ДО
+     сборки (у админа это обычно D:\\\\rust\\\\rust_client_263 — клиент ДО
      оптимизации), --new-dir — папка НОВОЙ (оптимизированной) сборки:
-       python make_update.py diff --old-dir "D:\\rust\\rust_client_263" --new-dir "D:\\rust\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
+       python make_update.py diff --old-dir "D:\\\\rust\\\\rust_client_263" --new-dir "D:\\\\rust\\\\Rust263_new" --version 263.1 --from-version 263 --tag client-263
      Если оптимизация делалась прямо в единственной папке, старую сборку
      достают из архива первой публикации (многотомный rust_client_263.rar
      открывается файлом .rar.001) и распаковывают в ЧИСТУЮ папку.
@@ -30,7 +30,7 @@ make_update.py — инкрементальные обновления клие�
   2) apply-cfg — вшить оптимизацию (cfg/client.cfg из tools/client-optimization)
      в папку клиента ПЕРЕД сборкой новой полной сборки (rar пакуй уже после этого;
      режим diff вшивает cfg в патч сам, отдельно запускать не нужно):
-       python make_update.py apply-cfg --client-dir "D:\\rust\\Rust263_new"
+       python make_update.py apply-cfg --client-dir "D:\\\\rust\\\\Rust263_new"
 
   3) merge --push — влить секцию «update» в манифест, закоммитить
      манифест в корень репозитория и поднять clientVersion в servers.json:
