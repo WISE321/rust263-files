@@ -611,13 +611,14 @@ func browseFolder(owner win.HWND, title string) (string, bool) {
 func (a *App) openSettings() {
 	var dlg *walk.Dialog
 	var leDir *walk.LineEdit
+	var cbGfx, cbFps *walk.ComboBox
 
 	_, runErr := (dec.Dialog{
 		AssignTo:   &dlg,
 		Title:      "Настройки",
 		Background: dB(colSide),
-		MinSize:    dec.Size{Width: 560, Height: 240},
-		Layout:     dec.VBox{},
+		MinSize:    dec.Size{Width: 620, Height: 400},
+		Layout:     dec.VBox{Margins: dec.Margins{Left: 14, Right: 14, Top: 12, Bottom: 10}, Spacing: 6},
 		Children: []dec.Widget{
 			dec.Label{Text: "Папка игры (куда распаковать клиент):", TextColor: colText},
 			dec.Composite{
@@ -631,7 +632,15 @@ func (a *App) openSettings() {
 					}},
 				},
 			},
+			dec.VSpacer{Size: 6},
+			dec.Label{Text: "Графика — пресет оптимизации клиента:", TextColor: colText},
+			dec.ComboBox{AssignTo: &cbGfx, Model: presetNames, CurrentIndex: presetIndex(a.settings.GraphicsPreset)},
+			dec.VSpacer{Size: 2},
+			dec.Label{Text: "Лимит FPS:", TextColor: colText},
+			dec.ComboBox{AssignTo: &cbFps, Model: fpsNames, CurrentIndex: fpsIndex(a.settings.FpsLimit)},
 			dec.VSpacer{Size: 4},
+			dec.Label{Text: "Пресет дописывается в cfg/client.cfg перед каждым запуском игры:", TextColor: colTextDim, Font: fontSubtitle},
+			dec.Label{Text: "чувствительность, звук и бинды не трогаются. «Не менять» = как выставлено в игре.", TextColor: colTextDim, Font: fontSubtitle},
 			dec.Label{Text: "Ссылки на клиент, список серверов и новости зашиты в лаунчер", TextColor: colTextDim, Font: fontSubtitle},
 			dec.Label{Text: "и меняются только в репозитории (servers.json) — здесь их менять нельзя.", TextColor: colTextDim, Font: fontSubtitle},
 			dec.VSpacer{StretchFactor: 1},
@@ -642,9 +651,25 @@ func (a *App) openSettings() {
 						if p := strings.TrimSpace(leDir.Text()); p != "" {
 							a.settings.GameDir = p
 						}
+						if cbGfx != nil {
+							if i := cbGfx.CurrentIndex(); i >= 0 && i < len(presetKeys) {
+								a.settings.GraphicsPreset = presetKeys[i]
+							}
+						}
+						if cbFps != nil {
+							if i := cbFps.CurrentIndex(); i >= 0 && i < len(fpsKeys) {
+								a.settings.FpsLimit = fpsKeys[i]
+							}
+						}
 						if err := saveSettings(a.settings); err != nil {
 							walk.MsgBox(dlg, "Ошибка", "Не удалось сохранить настройки: "+err.Error(), walk.MsgBoxIconError)
 							return
+						}
+						if err := a.writeClientCfg(); err != nil {
+							walk.MsgBox(dlg, "Настройки",
+								"Настройки сохранены, но записать cfg/client.cfg пока не удалось:\n"+err.Error()+
+									"\n\nПресет применится перед запуском игры.",
+								walk.MsgBoxIconWarning)
 						}
 						dlg.Accept()
 					}},
