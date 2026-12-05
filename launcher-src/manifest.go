@@ -11,6 +11,7 @@ import (
         "os"
         "path/filepath"
         "strings"
+        "sync"
         "sync/atomic"
         "time"
 
@@ -139,6 +140,60 @@ func (a *App) effectiveManifestURL() string {
         a.mu.Lock()
         defer a.mu.Unlock()
         return strings.TrimSpace(a.remote.ClientManifest)
+}
+
+// patchAvail — результат проверки «есть ли патч для этой установки»:
+// ok=true — манифест содержит секцию update, применимую к локальной версии
+// (update.from совпал); size — что скачается по патчу, full — что пришлось
+// бы качать без него (полная сборка).
+type patchAvail struct {
+        ok   bool
+        size int64
+        full int64
+}
+
+// patchCache — кэш последней проверки: список серверов обновляется раз в
+// минуту, но манифест незачем дёргать сетью каждый раз — для одной и той же
+// пары версий достаточно раза в 5 минут (raw.githubusercontent.com всё равно
+// кэшируется в CDN до ~5 минут).
+var patchCacheMu sync.Mutex
+
+var patchCache struct {
+        key   string // «локальная версия|актуальная версия»
+        at    time.Time
+        avail patchAvail
+}
+
+// clientPatchAvail — применим ли патч-пакет из client-manifest.json к
+// установленному клиенту версии local (используется, чтобы уже в
+// уведомлении об обновлении честно назвать размер: мегабайты патча вместо
+// ~22 ГБ полной сборки). ok=false — патча нет, версия не та или манифест
+// недоступен: обновление идёт полной сборкой, как раньше.
+func (a *App) clientPatchAvail(local, remote string) patchAvail {
+        if local == "" || remote == "" || local == remote {
+                return patchAvail{}
+        }
+        key := local + "|" + remote
+        patchCacheMu.Lock()
+        if patchCache.key == key && time.Since(patchCache.at) < 5*time.Minute {
+                r := patchCache.avail
+                patchCacheMu.Unlock()
+                return r
+        }
+        patchCacheMu.Unlock()
+
+        var res patchAvail
+        if murl := a.effectiveManifestURL(); murl != "" {
+                if m, fetched := fetchClientManifest(murl); fetched {
+                        if upd := m.usableUpdate(); upd != nil && upd.From == local {
+                                res = patchAvail{ok: true, size: upd.totalSize(), full: m.totalSize()}
+                        }
+                }
+        }
+        patchCacheMu.Lock()
+        patchCache.key, patchCache.at, patchCache.avail = key, time.Now(), res
+        patchCacheMu.Unlock()
+        return res
 }
 
 // fileSHA256 — хеш файла (пустая строка при ошибке чтения).
