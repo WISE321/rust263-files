@@ -875,6 +875,22 @@ func updateBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
 	}
 }
 
+// clientBarPaint — полоса «доступна новая версия клиента»: тот же градиентный
+// фрейм, что у полосы обновления лаунчера; клик открывает вкладку ЗАГРУЗКИ
+// и запускает скачивание (видимость управляется в syncVersions, updates.go).
+func clientBarPaint(cwRef **walk.CustomWidget) walk.PaintFunc {
+	return func(canvas *walk.Canvas, bounds walk.Rectangle) error {
+		clearPaint(canvas, cwRef, brushContent, bounds)
+		if frame := frames["play"]; frame != nil {
+			if err := canvas.DrawImageStretchedPixels(frame, bounds); err != nil {
+				return err
+			}
+		}
+		return canvas.DrawTextPixels("ДОСТУПНА НОВАЯ ВЕРСИЯ КЛИЕНТА — НАЖМИТЕ, ЧТОБЫ СКАЧАТЬ", wfBold, colOnYellow, bounds,
+			walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+	}
+}
+
 // playBarBtn — нижняя градиентная кнопка ИГРАТЬ.
 func playBarBtn(assignTo **walk.CustomWidget, onClick func(x, y int, b walk.MouseButton)) dec.CustomWidget {
 	handler := func(x, y int, b walk.MouseButton) {

@@ -12,6 +12,7 @@
   ],
   "clientManifest": "https://raw.githubusercontent.com/WISE321/rust263-files/main/client-manifest.json",
   "clientVersion": "263",
+  "legacyClientOutdated": true,
   "notice": "",
   "discord": "",
   "telegram": "",
