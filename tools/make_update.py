@@ -27,8 +27,8 @@ make_update.py — инкрементальные обновления клие�
      Если в --new-dir нет cfg/client.cfg, туда сам кладётся оптимизация
      (tools/client-optimization/client.cfg, --no-inject-cfg отключает).
 
-  2) apply-cfg — вшить оптимизацию (cfg/client.cfg из пресетов gfx.go) в папку
-     клиента ПЕРЕД сборкой новой полной сборки (rar пакуй уже после этого;
+  2) apply-cfg — вшить оптимизацию (cfg/client.cfg из tools/client-optimization)
+     в папку клиента ПЕРЕД сборкой новой полной сборки (rar пакуй уже после этого;
      режим diff вшивает cfg в патч сам, отдельно запускать не нужно):
        python make_update.py apply-cfg --client-dir "D:\\rust\\Rust263_new"
 
@@ -72,9 +72,10 @@ DEFAULT_EXCLUDES = [
     "Rust263_update.download",
 ]
 
-# Оптимизация, вшиваемая в САМ КЛИЕНТ (генерируется tools/gen_client_cfg.py
-# из пресетов gfx.go): именно этот файл кладётся в патч и в apply-cfg, чтобы
-# настройки жили не только в лаунчере, но и в самой папке игры.
+# Оптимизация, вшиваемая в САМ КЛИЕНТ (источник значений — таблица в
+# tools/gen_client_cfg.py, перенесена из конфига современного Rust): именно
+# этот файл кладётся в патч и в apply-cfg — настройки живут в самой папке
+# игры, лаунчер их не трогает.
 OPT_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "client-optimization", "client.cfg")
 OPT_CFG_URL = (f"https://raw.githubusercontent.com/{REPO}/main/"
@@ -300,7 +301,7 @@ def build_patch(old_dir, new_dir, version, from_version, out_dir, part_mb, tag, 
             )
 
     # Оптимизация вшивается в САМ КЛИЕНТ: если в новой папке нет cfg/client.cfg,
-    # кладём генерированный (tools/gen_client_cfg.py из пресетов gfx.go) — cfg
+    # кладём вшиваемый (tools/client-optimization/client.cfg) — cfg
     # попадёт в патч, и игроки получат настройки без переустановки клиента.
     if inject_cfg:
         what = inject_optimized_cfg(new_dir)
@@ -643,7 +644,7 @@ def merge_manifests(full_path, update_path, tag, out_path, push=False):
     print(f"  версия: {m.get('version')}, частей полной сборки: {len(m.get('parts', []))}, "
           f"патч {upd.get('from')} -> {m.get('version')}: {human(upd.get('size', 0))}, "
           f"удалить файлов: {len(upd.get('remove', []))}")
-    if tag and tag != f"client-{m.get('version')}":
+    if tag and tag != f"client-{m.get('version')}" :
         print(f"  ретро-патч: части патча обязаны лежать в релизе {tag} "
               f"(gh release upload {tag} ... --clobber), иначе у игроков будет 404.")
     if push:
@@ -699,7 +700,7 @@ def main():
             sys.exit("--part-size должен быть не меньше 1 МБ")
         if not args.tag:
             print("URL-ы частей не проставлены — при заливке укажи --tag client-<версия> "
-                  "(или они проставятся сами в режиме merge).")
+                  "(или они проставятся сами в режиме merge)." )
         from_version = args.from_version or read_version_marker(args.old_dir) or "263"
         build_patch(args.old_dir, args.new_dir, args.version, from_version,
                     args.out_dir, args.part_size, args.tag, args.exclude,
