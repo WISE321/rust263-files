@@ -36,52 +36,82 @@ func (a *App) startDownload() {
 	if !atomic.CompareAndSwapInt32(&a.busy, 0, 1) {
 		return
 	}
-	defer atomic.StoreInt32(&a.busy, 0)
+	// Вся подготовка (запрос манифеста, вопросы игроку, скачивание) идёт в
+	// отдельной горутине: сеть не должна замораживать окно. busy держится
+	// до конца скачивания — кнопки ИГРАТЬ/СКАЧАТЬ блокируются корректно.
+	go func() {
+		defer atomic.StoreInt32(&a.busy, 0)
+		url := a.effectiveDownloadURL()
+		version := a.effectiveVersion()
+		dir := a.settings.GameDir
+		if dir == "" {
+			dir = `C:\Rust263`
+		}
 
-	url := a.effectiveDownloadURL()
-	version := a.effectiveVersion()
-	if url == "" {
-		walk.MsgBox(a.mw, "Нет ссылки", "Ссылка на архив клиента не задана (downloadUrl в servers.json).", walk.MsgBoxIconWarning)
-		return
-	}
-	dir := a.settings.GameDir
-	if dir == "" {
-		dir = `C:\Rust263`
-	}
-	// прикинуть размер архива для текста вопроса (не удалось — не критично);
-	// gofile отдаёт размер только с авторизацией гостя
-	sizeNote := "размер уточнится при скачивании"
-	if req, err := http.NewRequest("HEAD", url, nil); err == nil {
-		if strings.Contains(url, "gofile.io") {
-			if tok := gofileGuestToken(); tok != "" {
-				req.Header.Set("Authorization", "Bearer "+tok)
+		// Новая схема: манифест клиента (части + SHA-256, GitHub Releases).
+		// client-manifest.json обновляется workflow сразу после публикации
+		// релиза client-* — обновление доходит до игроков при следующем запуске.
+		if murl := a.effectiveManifestURL(); murl != "" {
+			if m, ok := fetchClientManifest(murl); ok {
+				ver := m.Version
+				if ver == "" {
+					ver = version
+				}
+				text := fmt.Sprintf("Будет скачан клиент Rust 263 (версия %s): %d частей, %s — и распакован в:\n%s\n\n"+
+					"Каждая часть проверяется по контрольной сумме. Нужно свободное место на архив и распаковку — они удалятся сами.\n"+
+					"Требуется Steam и лицензия Rust.\n\nНачать?", ver, len(m.Parts), humanGB(float64(m.totalSize())), dir)
+				if walk.MsgBox(a.mw, "Скачать клиент", text, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+					return
+				}
+				a.cancelDL.Store(false)
+				a.setButtons(false)
+				a.downloadManifestWorker(m, dir, version)
+				return
 			}
 		}
-		if resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req); err == nil {
-			if resp.Body != nil {
-				resp.Body.Close()
+
+		// Запасная схема: цельный архив по ссылке downloadUrl (gofile/Яндекс).
+		if url == "" {
+			walk.MsgBox(a.mw, "Нет ссылки", "Ссылка на архив клиента не задана (downloadUrl в servers.json).", walk.MsgBoxIconWarning)
+			return
+		}
+		// прикинуть размер архива для текста вопроса (не удалось — не критично);
+		// gofile отдаёт размер только с авторизацией гостя
+		sizeNote := "размер уточнится при скачивании"
+		if req, err := http.NewRequest("HEAD", url, nil); err == nil {
+			if strings.Contains(url, "gofile.io") {
+				if tok := gofileGuestToken(); tok != "" {
+					req.Header.Set("Authorization", "Bearer "+tok)
+				}
 			}
-			if resp.ContentLength > 0 {
-				sizeNote = "размер архива: " + humanGB(float64(resp.ContentLength))
+			if resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req); err == nil {
+				if resp.Body != nil {
+					resp.Body.Close()
+				}
+				if resp.ContentLength > 0 {
+					sizeNote = "размер архива: " + humanGB(float64(resp.ContentLength))
+				}
 			}
 		}
-	}
-	r := walk.MsgBox(a.mw, "Скачать клиент",
-		fmt.Sprintf("Будет скачан архив клиента Rust 263 (%s) и распакован в:\n%s\n\n"+
-			"Нужно свободное место на архив и распаковку — архив удалится сам.\n"+
-			"Требуется Steam и лицензия Rust.\n\nНачать?", sizeNote, dir),
-		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
-	if r != walk.DlgCmdYes {
-		return
-	}
+		r := walk.MsgBox(a.mw, "Скачать клиент",
+			fmt.Sprintf("Будет скачан архив клиента Rust 263 (%s) и распакован в:\n%s\n\n"+
+				"Нужно свободное место на архив и распаковку — архив удалится сам.\n"+
+				"Требуется Steam и лицензия Rust.\n\nНачать?", sizeNote, dir),
+			walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
+		if r != walk.DlgCmdYes {
+			return
+		}
 
-	a.cancelDL.Store(false)
-	a.setButtons(false)
-	go a.downloadWorker(url, dir, version)
+		a.cancelDL.Store(false)
+		a.setButtons(false)
+		a.downloadWorker(url, dir, version)
+	}()
 }
 
 func (a *App) downloadWorker(url, dir, version string) {
 	defer a.setButtons(true)
+	atomic.StoreInt64(&a.dlTotal, 0) // цельный архив — прогресс считается по нему одному
+	a.dlLabel = ""
 	a.syncStatus("Подготовка...")
 
 	_ = os.MkdirAll(dir, 0o755)
@@ -164,6 +194,15 @@ func (a *App) tryDownloadSource(src, dir, version, archivePath, partPath string)
 	}
 
 	// --- фаза 2: распаковка
+	if err := a.extractAndFinalize(archivePath, dir, version); err != nil {
+		return nil, err // диск/битый архив — зеркала не помогут, стоп
+	}
+	return nil, nil
+}
+
+// extractAndFinalize — распаковка готового архива и финализация установки.
+// Общая для обеих схем скачивания: цельный архив по ссылке и части манифеста.
+func (a *App) extractAndFinalize(archivePath, dir, version string) error {
 	a.mw.Synchronize(func() {
 		if a.cancelBtn != nil {
 			a.cancelBtn.SetVisible(false)
@@ -173,7 +212,7 @@ func (a *App) tryDownloadSource(src, dir, version, archivePath, partPath string)
 	kind, kerr := sniffArchive(archivePath)
 	if kerr != nil {
 		os.Remove(archivePath)
-		return fmt.Errorf("источник отдал не архив: %v", kerr), nil
+		return fmt.Errorf("источник отдал не архив: %v", kerr)
 	}
 	a.syncStatus("Распаковка (это долго, не закрывайте окно)...")
 	a.syncProgress(0)
@@ -184,10 +223,8 @@ func (a *App) tryDownloadSource(src, dir, version, archivePath, partPath string)
 		xerr = extractRar(archivePath, dir, a)
 	}
 	if xerr != nil {
-		a.syncStatus("Ошибка распаковки: " + xerr.Error())
-		return nil, xerr // диск/битый архив — зеркала не помогут, стоп
+		return xerr
 	}
-
 	// архив удаляется сам — место под него не остаётся
 	_ = os.Remove(archivePath)
 	_ = os.WriteFile(versionFilePath(dir), []byte(version), 0o644)
@@ -200,7 +237,7 @@ func (a *App) tryDownloadSource(src, dir, version, archivePath, partPath string)
 	msg += "\n\nНапоминаем: для игры нужен запущенный Steam и лицензия Rust."
 	walk.MsgBox(a.mw, "Готово", msg, walk.MsgBoxIconInformation)
 	go a.refreshServers() // обновить версии и новости
-	return nil, nil
+	return nil
 }
 
 // isGofilePage — это страница gofile (…/d/ID), а не прямой файл.
@@ -317,9 +354,23 @@ func downloadFile(url, archivePath, partPath string, a *App, authToken string) e
 			written += int64(nr)
 			if total > 0 && time.Since(lastUI) > 500*time.Millisecond {
 				lastUI = time.Now()
-				pct := int(100 * written / total)
+				// при скачивании по манифесту прогресс общий по всем частям:
+				// dlBase — уже скачанные части, dlTotal — размер всего клиента
+				doneAll, totAll := written, total
+				if bt := atomic.LoadInt64(&a.dlTotal); bt > 0 {
+					doneAll = atomic.LoadInt64(&a.dlBase) + written
+					totAll = bt
+				}
+				pct := 0
+				if totAll > 0 {
+					pct = int(100 * doneAll / totAll)
+				}
 				a.syncProgress(pct)
-				a.syncStatus(fmt.Sprintf("Скачивание: %s из %s (%d%%)", humanGB(float64(written)), humanGB(float64(total)), pct))
+				label := a.dlLabel
+				if label != "" {
+					label += ": "
+				}
+				a.syncStatus(fmt.Sprintf("%sСкачивание: %s из %s (%d%%)", label, humanGB(float64(doneAll)), humanGB(float64(totAll)), pct))
 			}
 		}
 		if rerr == io.EOF {
