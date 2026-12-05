@@ -261,18 +261,18 @@ var (
 // ---------------------------------------------------------------- модель
 
 type Settings struct {
-	GameDir        string            `json:"gameDir"`
-	DownloadURL    string            `json:"downloadUrl"`
-	ServersURL     string            `json:"serversUrl"`
-	NewsURL        string            `json:"newsUrl"`        // свой news.json (пусто = вшитый GitHub)
-	LastServer     string            `json:"lastServer"`     // host:port последнего сервера
-	GraphicsPreset string            `json:"graphicsPreset"` // "", "low", "medium", "high" — пресет cfg/client.cfg
-	FpsLimit       string            `json:"fpsLimit"`       // "", "60", "120", "144", "240", "0" (без лимита)
-	GfxOverrides   map[string]string `json:"gfxOverrides"`   // персональные настройки поверх пресета (id настройки -> значение)
-	MemMode        string            `json:"memMode"`        // "", "smooth1024", "smooth2048", "lowram" — режим памяти (gc.buffer/gc.interval)
-	PriorityHigh   bool              `json:"priorityHigh"`   // запускать игру с высоким приоритетом
-	GfxInit        bool              `json:"gfxInit"`        // настройки оптимизации уже сохранялись (true после первого
-	// сохранения в диалоге или авто-включения пресета по умолчанию)
+	GameDir      string `json:"gameDir"`
+	DownloadURL  string `json:"downloadUrl"`
+	ServersURL   string `json:"serversUrl"`
+	NewsURL      string `json:"newsUrl"`      // свой news.json (пусто = вшитый GitHub)
+	LastServer   string `json:"lastServer"`   // host:port последнего сервера
+	PriorityHigh bool   `json:"priorityHigh"` // запускать игру с высоким приоритетом
+
+	// Настроек графики в лаунчере с 06.12.2026 НЕТ: оптимизация вшита в сам
+	// клиент (cfg/client.cfg, tools/gen_client_cfg.py) и меняется в НАСТРОЙКАХ
+	// САМОЙ ИГРЫ или консоли F1. Старые ключи settings.json (graphicsPreset,
+	// fpsLimit, gfxOverrides, memMode, gfxInit) больше не читаются и при
+	// следующем сохранении просто исчезнут из файла.
 }
 
 type cardWidgets struct {
@@ -292,7 +292,6 @@ type App struct {
 	lblLauncherUpd *walk.Label
 	verLocal       *walk.Label
 	verRemote      *walk.Label
-	lblGfx         *walk.Label // «Оптимизация: …» на вкладке ЗАГРУЗКИ
 	newsEdit       *walk.TextEdit
 	searchEdit     *walk.LineEdit // поиск по серверам в шапке
 	logoView       *walk.ImageView
@@ -555,22 +554,6 @@ func loadSettings() Settings {
 	if s.GameDir == "" {
 		s.GameDir = `C:\Rust263`
 	}
-	// ОПТИМИЗАЦИЯ ПО УМОЛЧАНИЮ. До 06.12.2026 пресет у всех был «Не менять»
-	// (пустая строка), effectiveGfx возвращал пустую карту и writeClientCfg не
-	// писал в cfg/client.cfg ни одной строки — «настройки с оптимизацией»
-	// реально не применялись, хотя лаунчер обновился (жалоба: «оптимизация не
-	// пришла, у меня дефолтная версия»). Тем, кто ни разу не сохранял настройки
-	// (gfxInit=false, все поля пусты), один раз включаем «Средняя — баланс»
-	// («графика как в новом Rust»). Осознанный выбор игрока (в т.ч. «Не
-	// менять», другой пресет, персональные значения) gfxInit=true не трогаем.
-	if !s.GfxInit {
-		s.GfxInit = true
-		if s.GraphicsPreset == "" && len(s.GfxOverrides) == 0 &&
-			s.MemMode == "" && s.FpsLimit == "" && !s.PriorityHigh {
-			s.GraphicsPreset = "medium"
-		}
-		_ = saveSettings(s)
-	}
 	return s
 }
 
@@ -711,14 +694,7 @@ func (a *App) play(srv a2s.Server) {
 		}
 	}
 	a.saveLastServer(srv)
-	// настройки графики применяются перед каждым запуском: если игра на выходе
-	// переписала client.cfg своими значениями — лаунчер вернёт свои
-	if err := a.writeClientCfg(); err != nil {
-		a.syncStatus("Настройки графики не применены: " + err.Error())
-	}
 	args := []string{"+connect", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))}
-	// режим экрана/разрешение — параметры движка Unity, работают на любой сборке
-	args = append(args, launchScreenArgs(a.settings.GfxOverrides)...)
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = a.settings.GameDir
 	if err := cmd.Start(); err != nil {
@@ -943,7 +919,6 @@ func main() {
 									dec.Label{Text: "Загрузки", TextColor: colText, Font: fontHeader},
 									dec.Label{AssignTo: &app.verLocal, Text: "Установленная версия: …", TextColor: colTextDim, Font: fontUI},
 									dec.Label{AssignTo: &app.verRemote, Text: "Актуальная версия: …", TextColor: colTextDim, Font: fontUI},
-									dec.Label{AssignTo: &app.lblGfx, Text: "Оптимизация: …", TextColor: colTextDim, Font: fontUI},
 									dec.Label{AssignTo: &app.lblUpdate, Visible: false, TextColor: colBad, Font: fontUIBold},
 									dec.Label{AssignTo: &app.lblLauncherUpd, Visible: false, TextColor: colWarn, Font: fontUIBold},
 									dec.VSpacer{Size: 4},
@@ -1146,10 +1121,7 @@ func main() {
 		app.status.SetText("Клиент не найден — открой вкладку ЗАГРУЗКИ.")
 	} else {
 		app.applyTabUI("srv")
-		// сразу видно, что оптимизация включена и куда пишется — раньше
-		// пресет молча применялся только при запуске игры, и казалось,
-		// что «настройки не пришли»
-		app.status.SetText("Готово. " + app.gfxStateText())
+		app.status.SetText("Готово.")
 	}
 
 	go app.refreshServers()
