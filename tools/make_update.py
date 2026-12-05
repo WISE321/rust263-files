@@ -632,7 +632,7 @@ def merge_manifests(full_path, update_path, tag, out_path, push=False):
     if upd.get("from") == m.get("version"):
         sys.exit(f"Секция update обновляет версию {upd.get('from')} в неё же "
                  f"({m.get('version')}) — лаунчер такую секцию игнорирует («обновление "
-                 f"в себя же»). Проверь --from-version/--version.")
+                 f"в себя же"). Проверь --from-version/--version.")
 
     upd.pop("version", None)  # версия задаётся верхним полем манифеста
     m["update"] = upd
