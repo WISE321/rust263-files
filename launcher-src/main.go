@@ -261,11 +261,13 @@ var (
 // ---------------------------------------------------------------- модель
 
 type Settings struct {
-	GameDir     string `json:"gameDir"`
-	DownloadURL string `json:"downloadUrl"`
-	ServersURL  string `json:"serversUrl"`
-	NewsURL     string `json:"newsUrl"`    // свой news.json (пусто = вшитый GitHub)
-	LastServer  string `json:"lastServer"` // host:port последнего сервера
+	GameDir        string `json:"gameDir"`
+	DownloadURL    string `json:"downloadUrl"`
+	ServersURL     string `json:"serversUrl"`
+	NewsURL        string `json:"newsUrl"`        // свой news.json (пусто = вшитый GitHub)
+	LastServer     string `json:"lastServer"`     // host:port последнего сервера
+	GraphicsPreset string `json:"graphicsPreset"` // "", "low", "medium", "high" — пресет cfg/client.cfg
+	FpsLimit       string `json:"fpsLimit"`       // "", "60", "120", "144", "240", "0" (без лимита)
 }
 
 type cardWidgets struct {
@@ -320,10 +322,17 @@ type App struct {
 	lastPct      int32
 	lastClick    time.Time
 	lastClickIdx int
+
+	// прогресс скачивания по манифесту: dlBase — байты уже скачанных частей
+	// (смещение прогресс-бара), dlTotal — общий размер всех частей, dlLabel —
+	// подпись текущей части в строке статуса («Часть 2/12»). Используются только
+	// горутиной скачивания.
+	dlBase, dlTotal int64
+	dlLabel         string
 }
 
 var defaultServers = []a2s.Server{
-	{Name: "Rust 263 Private", Host: "127.0.0.1", Port: 28015},
+	{Name: "Rust 263 Private", Host: "138.124.184.116", Port: 28015},
 }
 
 // ---------------------------------------------------------------- пути/файлы
@@ -363,12 +372,22 @@ func writeLauncherSeen(ver string) {
 // успешной распаковки и сверяет с clientVersion из servers.json.
 func versionFilePath(dir string) string { return filepath.Join(dir, "client_version.txt") }
 
+// legacyClientVersion — версия, которую считаем установленной у игроков,
+// скачавших клиент до появления манифеста (метка в client_version.txt была
+// пустой): иначе первый запуск нового лаунчера предложил бы перекачать 22 ГБ.
+const legacyClientVersion = "263"
+
 func localVersion(dir string) string {
 	data, err := os.ReadFile(versionFilePath(dir))
-	if err != nil {
-		return ""
+	if err == nil {
+		if v := strings.TrimSpace(string(data)); v != "" {
+			return v
+		}
 	}
-	return strings.TrimSpace(string(data))
+	if _, err := os.Stat(filepath.Join(dir, "RustClient.exe")); err == nil {
+		return legacyClientVersion // клиент стоит, метки нет — считаем 263
+	}
+	return ""
 }
 
 func loadSettings() Settings {
@@ -521,6 +540,11 @@ func (a *App) play(srv a2s.Server) {
 		}
 	}
 	a.saveLastServer(srv)
+	// пресет графики применяется перед каждым запуском: если игра на выходе
+	// переписала client.cfg своими значениями — лаунчер вернёт свои
+	if err := a.writeClientCfg(); err != nil {
+		a.syncStatus("Пресет графики не применён: " + err.Error())
+	}
 	cmd := exec.Command(exe, "+connect", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)))
 	cmd.Dir = a.settings.GameDir
 	if err := cmd.Start(); err != nil {
