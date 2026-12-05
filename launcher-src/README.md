@@ -42,7 +42,7 @@
 
 `servers.json` → `downloadUrl` — основной источник архива; `downloadMirrors` —
 запасные, лаунчер пробует источники по очереди, если очередной не отвечает
-(например, провайдер режет gofile целиком — «connection was forcibly closed»). 
+(например, провайдер режет gofile целиком — «connection was forcibly closed»).
 Поддерживаются:
 
 - прямые ссылки на файл (как `store-….gofile.io/download/web/…`);

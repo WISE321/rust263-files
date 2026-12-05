@@ -235,7 +235,7 @@ func (a *App) downloadManifestWorker(m clientManifest, dir, version string) {
         }
 
         // склеиваем части в один архив, одновременно считая его SHA-256
-        a.syncStatus("Склеивание архива (это может занять пару минуты)…")
+        a.syncStatus("Склеивание архива (это может занять пару минут)…")
         a.syncProgress(0)
         got, jerr := joinParts(partsDir, m, archivePath)
         if jerr != nil {
