@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -342,6 +343,44 @@ func (a *App) effectiveGfx() map[string]string {
 		vals["fps.limit"] = f
 	}
 	return vals
+}
+
+// gfxStateText — состояние оптимизации одной строкой для интерфейса
+// (статусная строка внизу окна, строка на вкладке ЗАГРУЗКИ и сообщение после
+// сохранения настроек). Нужно, чтобы оптимизация была ВИДНА игроку: раньше
+// пресет молча применялся при запуске игры, и складывалось ощущение, что
+// «настройки с оптимизацией не пришли».
+func (a *App) gfxStateText() string {
+	var parts []string
+	if a.settings.GraphicsPreset != "" {
+		parts = append(parts, "пресет «"+presetNames[presetIndex(a.settings.GraphicsPreset)]+"»")
+	}
+	personal := 0
+	for _, v := range a.settings.GfxOverrides {
+		if strings.TrimSpace(v) != "" {
+			personal++
+		}
+	}
+	if personal > 0 {
+		parts = append(parts, fmt.Sprintf("персональных настроек: %d", personal))
+	}
+	if a.settings.MemMode != "" {
+		parts = append(parts, "память: "+memNames[memIndex(a.settings.MemMode)])
+	}
+	if a.settings.FpsLimit != "" {
+		if a.settings.FpsLimit == "0" {
+			parts = append(parts, "FPS без лимита")
+		} else {
+			parts = append(parts, "лимит FPS "+a.settings.FpsLimit)
+		}
+	}
+	if a.settings.PriorityHigh {
+		parts = append(parts, "высокий приоритет")
+	}
+	if len(parts) == 0 {
+		return "Оптимизация выключена (в НАСТРОЙКАХ выбрано «Не менять»)"
+	}
+	return "Оптимизация: " + strings.Join(parts, ", ") + " — пишется в cfg\\client.cfg"
 }
 
 // writeClientCfg — записать настройки в cfg/client.cfg папки игры. Читает
