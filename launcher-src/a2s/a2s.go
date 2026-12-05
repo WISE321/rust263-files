@@ -174,11 +174,16 @@ type Config struct {
 	ClientManifest  string   `json:"clientManifest"`  // client-manifest.json: части архива + SHA-256 (новая схема скачивания), пусто = цельный архив по downloadUrl
 	Notice          string   `json:"notice"`
 	ClientVersion   string   `json:"clientVersion"`
-	Discord         string   `json:"discord"`  // ссылка на Discord (пусто = кнопка-заглушка)
-	Telegram        string   `json:"telegram"` // ссылка на Telegram (пусто = кнопка-заглушка)
-	NewsURL         string   `json:"newsUrl"`  // свой URL news.json (пусто = вшитый GitHub)
+	Discord         string   `json:"discord"`         // ссылка на Discord (пусто = кнопка-заглушка)
+	Telegram        string   `json:"telegram"`        // ссылка на Telegram (пусто = кнопка-заглушка)
+	NewsURL         string   `json:"newsUrl"`         // свой URL news.json (пусто = вшитый GitHub)
 	LauncherURL     string   `json:"launcherUrl"`     // новый exe лаунчера (самообновление)
 	LauncherVersion string   `json:"launcherVersion"` // метка версии лаунчера (≠ сборке = есть апдейт)
+	// LegacyClientOutdated — «клиенты без метки версии (установлены вручную
+	// до появления лаунчера) считаются устаревшими»: таким игрокам
+	// предлагается скачать актуальную сборку. Те, у кого client_version.txt
+	// есть (ставили через лаунчер), сравниваются по версии как раньше.
+	LegacyClientOutdated bool `json:"legacyClientOutdated"`
 }
 
 // ParseConfig принимает либо {"servers":[...],"downloadUrl":...}, либо просто [...].
