@@ -8,11 +8,11 @@
    ```
    → появится папка `release_client-264/` с частями по ~1.9 ГБ + `manifest.json` (SHA-256 всех частей и архива).
 
-2. Публикация (нужен GitHub CLI, один раз: `gh auth login`):
+2. Публикация (нужен GitHub CLI, один раз: `gh auth login`; если нет git.exe — добавляй `-R WISE321/rust263-files` к командам gh):
    ```
-   gh release create client-264 --draft --title "Клиент 264" --notes "Обновление"
-   gh release upload client-264 release_client-264/* --clobber
-   gh release edit client-264 --draft=false
+   gh release create client-264 --draft --title "Клиент 264" --notes "Обновление" -R WISE321/rust263-files
+   gh release upload client-264 release_client-264/* --clobber -R WISE321/rust263-files
+   gh release edit client-264 --draft=false -R WISE321/rust263-files
    ```
    После публикации релиза лаунчеры игроков при следующем запуске увидят «доступна новая версия клиента» и скачают её сами (части, докачка, проверка SHA-256).
 
@@ -52,8 +52,12 @@ bash install_oxide.sh --dry-run   # показать план
 bash install_oxide.sh             # останов → бэкап → Oxide 2.0.6353 → плагин → запуск
 ```
 - Официальный Oxide под протокол 2574.263.1: OxideMod/Oxide.Rust **2.0.6353** (27.01.2025).
-- Плагин: `server-plugin/PrimeOptimizer.cs` — чистка выпавших предметов/мешков/трупов (главный рычаг FPS сервера на малом онлайне) + стартовые convar-команды из конфига.
-- Консоль сервера: `optimizer.status`, `optimizer.clean`, `optimizer.save`.
+- Плагин: `server-plugin/PrimeOptimizer.cs` (v1.1.0):
+  - чистка выпавших предметов/мешков/трупов — главный рычаг FPS сервера на малом онлайне;
+  - **защита дропа в рейде**: возраст дропа/мешков/трупов отсчитывается от ПОСЛЕДНЕГО БОЯ рядом (радиус 60 м, память зоны 30 мин) — ресурсы, сброшенные на пол во время рейда, не исчезают, а после боя у игроков есть полный срок (60 мин) на сбор;
+  - стартовый convar-пакет из конфига: `server.saveinterval 600`, `batching.colliders 0` (безопасные); опционально в конфиг: `nav_disable true` / `ai.think 0` (ломают животных — только осознанно);
+  - опциональный ежедневный рестарт в фиксированный час UTC (`RestartDailyHourUtc`, по умолчанию выключен) — сбрасывает утечки памяти.
+- Консоль сервера: `optimizer.status` (сущности, боевые зоны, статистика), `optimizer.clean`, `optimizer.save`.
 - Конфиг после первого запуска: `<сервер>/oxide/config/PrimeOptimizer.json`.
 - Откат в любой момент: `bash install_oxide.sh --rollback` (бэкапы в `/opt/rust/backups/`).
 
