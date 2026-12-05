@@ -229,6 +229,14 @@ func (a *App) syncVersions() {
 	// (legacyClientOutdated). Клиент вовсе не установлен (local == "") — не
 	// считаем это «обновлением»: его путь — вкладка ЗАГРУЗКИ, без попапов.
 	needClient := remote != "" && local != "" && (local != remote || (legacy && legacyOutdated))
+	// применим ли к этой установке патч «только изменения» (update.from ==
+	// локальной версии): чтобы уже в уведомлении честно назвать размер —
+	// мегабайты патча вместо ~22 ГБ полной сборки. Сеть — до Synchronize:
+	// в UI-поток попадают только готовые строки.
+	patch := a.clientPatchAvail(local, remote)
+	if !needClient {
+		patch = patchAvail{}
+	}
 	a.mw.Synchronize(func() {
 		if a.verLocal != nil {
 			if local == "" {
@@ -250,7 +258,12 @@ func (a *App) syncVersions() {
 			// ПУСТОЙ, и игрок не видел уведомления об обновлении клиента.
 			// Теперь текст ставится явно при каждом показе.
 			if needClient {
-				a.lblUpdate.SetText("Доступна новая версия клиента (" + remote + ") — нажми «СКАЧАТЬ КЛИЕНТ», лаунчер скачает её по частям и распакует сам.")
+				if patch.ok {
+					a.lblUpdate.SetText(fmt.Sprintf("Доступна новая версия клиента (%s) — обновление всего %s, полная сборка (%s) не нужна. Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».",
+						remote, humanMB(float64(patch.size)), humanGB(float64(patch.full))))
+				} else {
+					a.lblUpdate.SetText("Доступна новая версия клиента (" + remote + ") — нажми «СКАЧАТЬ КЛИЕНТ», лаунчер скачает её по частям и распакует сам.")
+				}
 			}
 			a.lblUpdate.SetVisible(needClient)
 		}
@@ -312,14 +325,21 @@ func (a *App) syncVersions() {
 		if needClient && atomic.LoadInt32(&a.busy) == 0 && atomic.CompareAndSwapInt32(&a.clientAsked, 0, 1) {
 			if readClientDeclined() == remote {
 				// уже отказывался от этой версии — тихо
-			} else if walk.MsgBox(a.mw, "Обновление клиента",
-				"Доступна новая версия клиента ("+remote+").\n"+
-					"Скачать сейчас? Лаунчер сам скачает её по частям и распакует.",
-				walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
-				a.applyTabUI("dl")
-				go a.startDownload()
 			} else {
-				writeClientDeclined(remote)
+				// с патчем игрок сразу видит, что качать 22 ГБ не придётся:
+				// только изменившиеся файлы (сотни МБ)
+				text := fmt.Sprintf("Доступна новая версия клиента (%s).\nСкачать сейчас? Лаунчер сам скачает её по частям и распакует.", remote)
+				if patch.ok {
+					text = fmt.Sprintf("Доступна новая версия клиента (%s).\nСкачается только ОБНОВЛЕНИЕ: %s — полная сборка (%s) не нужна.\nОбновить сейчас?",
+						remote, humanMB(float64(patch.size)), humanGB(float64(patch.full)))
+				}
+				if walk.MsgBox(a.mw, "Обновление клиента", text,
+					walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+					a.applyTabUI("dl")
+					go a.startDownload()
+				} else {
+					writeClientDeclined(remote)
+				}
 			}
 		}
 	})
@@ -337,8 +357,14 @@ func (a *App) syncNews() {
 	// установка (без метки) помечена в servers.json устаревшей
 	local, legacy := clientVersionInfo(a.resolveGameDir())
 	if cfg.ClientVersion != "" && local != "" && (local != cfg.ClientVersion || (legacy && cfg.LegacyClientOutdated)) {
-		b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
-			"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
+		if patch := a.clientPatchAvail(local, cfg.ClientVersion); patch.ok {
+			// патч применим: сразу говорим, что полные ~22 ГБ качать не придётся
+			b.WriteString(fmt.Sprintf("ВАЖНО: доступна новая версия клиента (%s). Обновление весит только %s — полная сборка не нужна. Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n",
+				cfg.ClientVersion, humanMB(float64(patch.size))))
+		} else {
+			b.WriteString("ВАЖНО: доступна новая версия клиента (" + cfg.ClientVersion +
+				"). Вкладка «ЗАГРУЗКИ» → «СКАЧАТЬ КЛИЕНТ».\n\n")
+		}
 	}
 	if lURL, lVer, _ := a.launcherUpdateAvailable(); lURL != "" {
 		verLabel := lVer
